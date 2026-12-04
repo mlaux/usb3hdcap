@@ -8,6 +8,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -24,6 +25,8 @@
 #include <media/v4l2-subdev.h>
 
 #define TW9900_REG_CHIP_ID			0x00
+#define TW9900_REG_CHIP_ID_ID_MASK		GENMASK(7, 3)
+#define TW9900_REG_CHIP_ID_REV_MASK		GENMASK(2, 0)
 #define TW9900_REG_CHIP_STATUS			0x01
 #define TW9900_REG_CHIP_STATUS_VDLOSS		BIT(7)
 #define TW9900_REG_CHIP_STATUS_HLOCK		BIT(6)
@@ -70,6 +73,7 @@
 #define TW9900_REG_VVBI				0x55
 
 #define TW9900_CHIP_ID				0x00
+#define TW9910_CHIP_ID				0x0B
 #define TW9900_STD_NTSC_M			0
 #define TW9900_STD_PAL_BDGHI			1
 #define TW9900_STD_AUTO				7
@@ -126,6 +130,12 @@ static const struct tw9900_regval tw9900_init_regs[] = {
 };
 
 static const struct tw9900_regval tw9900_pal_regs[] = {
+	{ TW9900_REG_OUT_FMT_CTL,	0xA7 },
+	{ TW9900_REG_VDELAY_LO,		0x19 },
+	{ TW9900_REG_VACTIVE_LO,	0xF0 },
+	{ TW9900_REG_CROP_HI,		0x02 },
+	{ TW9900_REG_HACTIVE_LO,	0xD0 },
+	{ TW9900_REG_VBI_CNTL,		0x58 },
 	{ TW9900_REG_STD,		0x01 },
 };
 
@@ -397,14 +407,14 @@ static int tw9900_s_stream(struct v4l2_subdev *sd, int on)
 
 		ret = tw9900_write_reg(client, TW9900_REG_OUT_FMT_CTL,
 				       TW9900_REG_OUT_FMT_CTL_STANDBY);
-		if (ret)
-			goto err_unlock;
 
 		tw9900->streaming = on;
 
 		mutex_unlock(&tw9900->mutex);
 
 		pm_runtime_put_autosuspend(&client->dev);
+
+		return ret;
 	}
 
 	return 0;
@@ -448,6 +458,8 @@ static int tw9900_s_routing(struct v4l2_subdev *sd, u32 input, u32 output,
 
 	tw9900->input = input;
 	tw9900->routed = true;
+	/* A new input needs a new querystd to detect progressive sources. */
+	tw9900->progressive = false;
 
 	mutex_unlock(&tw9900->mutex);
 
@@ -455,10 +467,9 @@ static int tw9900_s_routing(struct v4l2_subdev *sd, u32 input, u32 output,
 	if (ret < 0)
 		return ret;
 
-	mutex_lock(&tw9900->mutex);
-	ret = tw9900_apply_input(tw9900);
-	mutex_unlock(&tw9900->mutex);
-
+	scoped_guard(mutex, &tw9900->mutex) {
+		ret = tw9900_apply_input(tw9900);
+	}
 	pm_runtime_put_autosuspend(&tw9900->client->dev);
 
 	return ret;
@@ -590,6 +601,9 @@ static int tw9900_querystd(struct v4l2_subdev *sd, v4l2_std_id *std)
 		return -EBUSY;
 	}
 
+	/* Drop the previous result; it is only set again on success. */
+	tw9900->progressive = false;
+
 	mutex_unlock(&tw9900->mutex);
 
 	ret = pm_runtime_resume_and_get(&tw9900->client->dev);
@@ -619,14 +633,14 @@ static int tw9900_querystd(struct v4l2_subdev *sd, v4l2_std_id *std)
 	}
 
 	ret = tw9900_get_stream_std(tw9900, std);
-	if (ret)
+	if (ret || *std == V4L2_STD_UNKNOWN)
 		goto out_unlock;
 
 	ret = tw9900_read_reg(tw9900->client, TW9900_REG_CHIP_STATUS_II);
 	if (ret < 0)
 		goto out_unlock;
 
-	tw9900->progressive = ret & TW9900_REG_CHIP_STATUS_II_NINTL;
+	tw9900->progressive = !!(ret & TW9900_REG_CHIP_STATUS_II_NINTL);
 	ret = 0;
 
 out_unlock:
@@ -712,6 +726,40 @@ static const struct v4l2_subdev_ops tw9900_subdev_ops = {
 static const struct v4l2_ctrl_ops tw9900_ctrl_ops = {
 	.s_ctrl	= tw9900_s_ctrl,
 };
+
+static int tw9900_check_id(struct tw9900 *tw9900,
+			   struct i2c_client *client)
+{
+	struct device *dev = &tw9900->client->dev;
+	u8 id, rev;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(&tw9900->client->dev);
+	if (ret < 0)
+		return ret;
+
+	mutex_lock(&tw9900->mutex);
+	ret = tw9900_read_reg(client, TW9900_REG_CHIP_ID);
+	mutex_unlock(&tw9900->mutex);
+
+	pm_runtime_put_autosuspend(&tw9900->client->dev);
+
+	if (ret < 0)
+		return ret;
+
+	id = FIELD_GET(TW9900_REG_CHIP_ID_ID_MASK, ret);
+	rev = FIELD_GET(TW9900_REG_CHIP_ID_REV_MASK, ret);
+
+	if (id != TW9900_CHIP_ID && id != TW9910_CHIP_ID) {
+		dev_err(dev, "Unexpected decoder id %#x (rev %u)\n", id, rev);
+		return -ENODEV;
+	}
+
+	dev_dbg(dev, "Found %s revision %u\n",
+		id == TW9910_CHIP_ID ? "TW9910" : "TW9900", rev);
+
+	return 0;
+}
 
 static int tw9900_runtime_resume(struct device *dev)
 {
@@ -867,6 +915,10 @@ static int tw9900_probe(struct i2c_client *client)
 	pm_runtime_set_autosuspend_delay(dev, TW9900_AUTOSUSPEND_DELAY_MS);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
+
+	ret = tw9900_check_id(tw9900, client);
+	if (ret)
+		goto err_disable_pm;
 
 	ret = v4l2_async_register_subdev(&tw9900->subdev);
 	if (ret) {

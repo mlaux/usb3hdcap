@@ -8,10 +8,12 @@
  */
 
 #include <linux/delay.h>
+#include <linux/hdmi.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/v4l2-dv-timings.h>
 #include <media/i2c/mst3367.h>
 #include <media/v4l2-device.h>
@@ -28,6 +30,14 @@ struct mst3367 {
 	int current_bank;
 	bool bt601;
 	struct v4l2_dv_timings timings;
+
+	/* protects avi_buf and avi_valid */
+	struct mutex avi_lock;
+	u8 avi_buf[HDMI_INFOFRAME_SIZE(AVI)];
+	bool avi_valid;
+
+	struct dentry *debugfs_dir;
+	struct v4l2_debugfs_if *infoframes;
 };
 
 static inline struct mst3367 *to_mst3367(struct v4l2_subdev *sd)
@@ -174,10 +184,13 @@ static const struct v4l2_dv_timings_cap mst3367_component_timings_cap = {
 
 static int mst_bank(struct mst3367 *mst, int bank)
 {
+	int ret;
+
 	if (mst->current_bank == bank)
 		return 0;
-	mst->current_bank = bank;
-	return mst3367_write(mst, 0x00, bank);
+	ret = mst3367_write(mst, 0x00, bank);
+	mst->current_bank = ret ? -1 : bank;
+	return ret;
 }
 
 static void mst3367_config(struct mst3367 *mst)
@@ -323,15 +336,99 @@ static const u8 csc_r2y_hd[] = {
 	0x20, 0x00,  0x00, 0x00,  0x20, 0x00,
 };
 
-#define COLOR_RGB 0x00
-#define COLOR_YUV422 0x20
-#define COLOR_YUV444 0x40
+/* Bank 2 HDMI packet registers */
+#define MST3367_PKT_STATUS		0x0b
+#define MST3367_PKT_STATUS_AVI		BIT(3)
+/* AVI InfoFrame data bytes PB1..PB13 */
+#define MST3367_AVI_PB1			0x48
+#define MST3367_AVI_PB1_FLAG		BIT(7)
+
+/*
+ * Read the AVI InfoFrame, unpack it into @avi and cache the raw bytes for
+ * debugfs. The cache is invalidated if no InfoFrame could be read. Returns
+ * -ENODATA if no InfoFrame has been received.
+ */
+static int mst3367_read_avi(struct mst3367 *mst,
+			    struct hdmi_avi_infoframe *avi)
+{
+	u8 buf[HDMI_INFOFRAME_SIZE(AVI)];
+	u8 *pb = buf + HDMI_INFOFRAME_HEADER_SIZE;
+	union hdmi_infoframe frame;
+	u8 csum = 0;
+	int k, ret;
+
+	ret = mst_bank(mst, 0x02);
+	if (ret)
+		goto out;
+
+	ret = mst3367_read(mst, MST3367_PKT_STATUS);
+	if (ret < 0)
+		goto out;
+	if (!(ret & MST3367_PKT_STATUS_AVI)) {
+		ret = -ENODATA;
+		goto out;
+	}
+
+	buf[0] = HDMI_INFOFRAME_TYPE_AVI;
+	buf[1] = 2;
+	buf[2] = HDMI_AVI_INFOFRAME_SIZE;
+	buf[3] = 0;
+
+	for (k = 0; k < HDMI_AVI_INFOFRAME_SIZE; k++) {
+		ret = mst3367_read(mst, MST3367_AVI_PB1 + k);
+		if (ret < 0)
+			goto out;
+		pb[k] = ret;
+	}
+	pb[0] &= ~MST3367_AVI_PB1_FLAG;
+
+	/* chip does not store the checksum, so regenerate it */
+	for (k = 0; k < HDMI_INFOFRAME_SIZE(AVI); k++)
+		csum += buf[k];
+	buf[3] = -csum;
+
+	ret = hdmi_infoframe_unpack(&frame, buf, sizeof(buf));
+	if (!ret)
+		*avi = frame.avi;
+
+out:
+	mutex_lock(&mst->avi_lock);
+	mst->avi_valid = !ret;
+	if (!ret)
+		memcpy(mst->avi_buf, buf, sizeof(buf));
+	mutex_unlock(&mst->avi_lock);
+
+	return ret;
+}
+
+static ssize_t
+mst3367_debugfs_if_read(u32 type, void *priv, struct file *filp,
+			char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct mst3367 *mst = to_mst3367(priv);
+	u8 buf[HDMI_INFOFRAME_SIZE(AVI)];
+	bool valid;
+
+	if (type != V4L2_DEBUGFS_IF_AVI || mst->input != MST3367_INPUT_HDMI)
+		return 0;
+
+	/* could be read while it's being updated */
+	mutex_lock(&mst->avi_lock);
+	valid = mst->avi_valid;
+	memcpy(buf, mst->avi_buf, sizeof(buf));
+	mutex_unlock(&mst->avi_lock);
+
+	if (!valid)
+		return -ENOENT;
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, sizeof(buf));
+}
 
 static void mst3367_write_csc(struct mst3367 *mst)
 {
 	bool comp = (mst->input == MST3367_INPUT_COMPONENT);
 	const u8 *csc;
-	u8 old_ab, reg_92;
+	u8 old_ab = 0, reg_92;
 	bool limited = false;
 	/* this can be overridden by the source */
 	bool bt601 = mst->timings.bt.width <= 720;
@@ -341,47 +438,50 @@ static void mst3367_write_csc(struct mst3367 *mst)
 		reg_92 = 0x66;
 		csc = csc_identity_component;
 	} else {
-		int pkt_status;
-		int color = 0;
-		int quant = 0;
-		int colorimetry = 0;
+		struct hdmi_avi_infoframe avi = {};
+		struct v4l2_hdmi_colorimetry c;
+		int ret;
 
-		mst_bank(mst, 0x02);
-		pkt_status = (mst3367_read(mst, 0x0c) & 0x3f) << 8 |
-			     (mst3367_read(mst, 0x0b) & 0xff);
-		if (mst3367_read(mst, 0x0e) & 0x08)
-			pkt_status |= 0x8000;
+		ret = mst3367_read_avi(mst, &avi);
+		if (ret && ret != -ENODATA)
+			dev_warn(mst->dev, "failed to read AVI InfoFrame: %d\n",
+				 ret);
 
-		/* ref: RxHdmiPacketColor */
-		if (pkt_status & 0x8) {
-			/* 0x00 = RGB, 0x20 = YUV422, 0x40 = YUV444 */
-			color = mst3367_read(mst, 0x48) & 0x60;
-			/* 0 = default, 1 = limited, 2 = full */
-			quant = mst3367_read(mst, 0x4a);
-			quant = quant < 0 ? 0 : (quant >> 2) & 0x03;
-			limited = quant == 1;
-			/* 0 = not stated, 1 = BT.601, 2 = BT.709 */
-			colorimetry = mst3367_read(mst, 0x49);
-			colorimetry = colorimetry < 0 ? 0 : colorimetry >> 6;
-		}
+		c = v4l2_hdmi_rx_colorimetry(&avi, NULL, mst->timings.bt.height);
+		limited = c.quantization == V4L2_QUANTIZATION_LIM_RANGE;
 
-		dev_info(mst->dev,
-			 "CSC: pkt_status=0x%04x color=0x%02x quant=%d colorimetry=%d\n",
-			 pkt_status, color, quant, colorimetry);
+		dev_dbg(mst->dev,
+			"AVI: %s colorspace=%d colorimetry=%d ec=%d q=%d yq=%d vic=%u\n",
+			ret ? "absent" : "present", avi.colorspace,
+			avi.colorimetry, avi.extended_colorimetry,
+			avi.quantization_range, avi.ycc_quantization_range,
+			avi.video_code);
 
-		if (color == COLOR_RGB) {
+		if (avi.colorspace == HDMI_COLORSPACE_RGB) {
 			reg_92 = limited ? 0x55 : 0x40;
 			csc = bt601 ? csc_r2y_sd : csc_r2y_hd;
-			dev_info(mst->dev, "CSC: HDMI RGB, %s R2Y\n",
-				 bt601 ? "BT.601" : "BT.709");
 		} else {
-			bt601 = colorimetry == 1;
+			switch (c.ycbcr_enc) {
+			case V4L2_YCBCR_ENC_601:
+			case V4L2_YCBCR_ENC_XV601:
+				bt601 = true;
+				break;
+			case V4L2_YCBCR_ENC_709:
+			case V4L2_YCBCR_ENC_XV709:
+				bt601 = false;
+				break;
+			default:
+				/* keep the size default */
+				break;
+			}
 			reg_92 = limited ? 0x66 : 0x62;
 			csc = csc_identity_hdmi;
-			dev_info(mst->dev,
-				 "CSC: HDMI YCbCr (0x%02x), %s\n",
-				 color, bt601 ? "BT.601" : "BT.709");
 		}
+
+		dev_info(mst->dev, "CSC: HDMI %s, %s, %s range\n",
+			 avi.colorspace == HDMI_COLORSPACE_RGB ? "RGB" : "YCbCr",
+			 bt601 ? "BT.601" : "BT.709",
+			 limited ? "limited" : "full");
 	}
 
 	mst->bt601 = bt601;
@@ -497,6 +597,7 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 	int k, status;
 	int prev_htotal = -1, prev_vtotal = -1, prev_hactive = -1;
 	int stable_count = 0;
+	int any_signal_detected = 0;
 
 	mst3367_enable_auto_position(mst);
 	msleep(100);
@@ -523,6 +624,7 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 			continue;
 		}
 
+		any_signal_detected = 1;
 		htotal = (mst3367_read(mst, 0x6a) << 8 |
 			  mst3367_read(mst, 0x6b)) & 0xfff;
 		vtotal = (mst3367_read(mst, 0x5b) << 8 |
@@ -538,11 +640,11 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 				 k, status, htotal, vtotal, hactive, stable_count);
 
 		/*
-		 * Require non-zero timings and two consecutive identical
-		 * readings before accepting
+		 * Require non-zero timings and consecutive matching readings
+		 * before accepting (within one vertical line for interlaced)
 		 */
 		if (htotal == 0 || vtotal == 0 || hactive == 0 ||
-		    htotal != prev_htotal || vtotal != prev_vtotal ||
+		    htotal != prev_htotal || abs(vtotal - prev_vtotal) > 1 ||
 		    hactive != prev_hactive) {
 			prev_htotal = htotal;
 			prev_vtotal = vtotal;
@@ -586,7 +688,7 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 	}
 
 	dev_err(mst->dev, "No HDMI signal lock after 10s\n");
-	return -ETIMEDOUT;
+	return any_signal_detected ? -ENOLCK : -ENOLINK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -842,7 +944,7 @@ static int component_poll_signal(struct mst3367 *mst,
 	}
 
 	dev_err(mst->dev, "No component signal lock after 10s\n");
-	return -ETIMEDOUT;
+	return -ENOLINK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -860,6 +962,10 @@ static int mst3367_s_routing(struct v4l2_subdev *sd, u32 input, u32 output,
 	mst->current_bank = -1;
 	mst->input = input;
 	memset(&mst->timings, 0, sizeof(mst->timings));
+
+	mutex_lock(&mst->avi_lock);
+	mst->avi_valid = false;
+	mutex_unlock(&mst->avi_lock);
 
 	if (input == MST3367_INPUT_NONE) {
 		mst_bank(mst, 0x00);
@@ -911,6 +1017,8 @@ static int mst3367_s_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
 	case MST3367_INPUT_HDMI:
 		if (!v4l2_valid_dv_timings(timings, &mst3367_hdmi_timings_cap,
 					   NULL, NULL))
+			return -ERANGE;
+		if (timings->bt.width & 1)
 			return -ERANGE;
 		mst->timings = *timings;
 		break;
@@ -1000,7 +1108,7 @@ static int mst3367_get_fmt(struct v4l2_subdev *sd,
 
 	fmt->format.code = MEDIA_BUS_FMT_UYVY8_2X8;
 	fmt->format.width = bt->width;
-	fmt->format.height = bt->height;
+	fmt->format.height = bt->interlaced ? bt->height / 2 : bt->height;
 	fmt->format.field = bt->interlaced ?
 		V4L2_FIELD_ALTERNATE : V4L2_FIELD_NONE;
 	fmt->format.colorspace = mst->bt601 ?
@@ -1031,6 +1139,7 @@ static int mst3367_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct mst3367 *mst;
+	int ret;
 
 	if (!i2c_check_functionality(client->adapter,
 				     I2C_FUNC_SMBUS_BYTE_DATA))
@@ -1045,7 +1154,17 @@ static int mst3367_probe(struct i2c_client *client)
 	mst->input = MST3367_INPUT_NONE;
 	mst->current_bank = -1;
 
+	ret = devm_mutex_init(dev, &mst->avi_lock);
+	if (ret)
+		return ret;
+
 	v4l2_i2c_subdev_init(&mst->sd, client, &mst3367_ops);
+
+	mst->debugfs_dir = debugfs_create_dir(mst->sd.name, v4l2_debugfs_root());
+	mst->infoframes = v4l2_debugfs_if_alloc(mst->debugfs_dir,
+						V4L2_DEBUGFS_IF_AVI,
+						&mst->sd,
+						mst3367_debugfs_if_read);
 
 	mst->pads[MST3367_PAD_HDMI].flags = MEDIA_PAD_FL_SINK;
 	mst->pads[MST3367_PAD_COMPONENT].flags = MEDIA_PAD_FL_SINK;
@@ -1059,7 +1178,10 @@ static int mst3367_probe(struct i2c_client *client)
 static void mst3367_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct mst3367 *mst = to_mst3367(sd);
 
+	v4l2_debugfs_if_free(mst->infoframes);
+	debugfs_remove_recursive(mst->debugfs_dir);
 	v4l2_device_unregister_subdev(sd);
 	media_entity_cleanup(&sd->entity);
 }

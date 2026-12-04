@@ -51,8 +51,8 @@
 /* USB control transfer helpers                                       */
 /* ------------------------------------------------------------------ */
 
-int vendor_out(struct usb3hdcap *hdcap, u8 request, u16 value, u16 index,
-	       u8 *data, u16 len)
+static int vendor_out(struct usb3hdcap *hdcap, u8 request, u16 value,
+		      u16 index, u8 *data, u16 len)
 {
 	int ret;
 	u8 *buf = NULL;
@@ -377,14 +377,13 @@ static int usb3hdcap_device_init(struct usb3hdcap *hdcap)
 	return 0;
 }
 
-int usb3hdcap_hw_init(struct usb3hdcap *hdcap)
+/*
+ * Route the current input and make it the current standard/timings.
+ * Fall back to a default if there is no signal.
+ * Only fails if the hardware can't be set up.
+ */
+static int usb3hdcap_hw_init(struct usb3hdcap *hdcap)
 {
-	/* Clear stale detection state from previous input */
-	hdcap->std = 0;
-	hdcap->requested_std = 0;
-	hdcap->detected_timings_present = 0;
-	hdcap->requested_timings_present = 0;
-
 	usb3hdcap_cs53l21_init(hdcap);
 
 	switch (hdcap->input) {
@@ -419,10 +418,15 @@ static int usb3hdcap_querycap(struct file *file, void *priv,
 static int usb3hdcap_enum_input(struct file *file, void *priv,
 				struct v4l2_input *i)
 {
+	struct usb3hdcap *hdcap = video_drvdata(file);
+
 	if (i->index > INPUT_HDMI)
 		return -EINVAL;
 
 	i->type = V4L2_INPUT_TYPE_CAMERA;
+	/* as of the last S_INPUT, QUERYSTD or QUERY_DV_TIMINGS */
+	if (i->index == hdcap->input && hdcap->no_signal)
+		i->status = V4L2_IN_ST_NO_SIGNAL;
 	switch (i->index) {
 	case INPUT_COMPOSITE:
 		strscpy(i->name, "Composite", sizeof(i->name));
@@ -463,28 +467,13 @@ static int usb3hdcap_fmt_vid_cap(struct file *file, void *priv,
 {
 	struct usb3hdcap *hdcap = video_drvdata(file);
 
-	int width = hdcap->width;
-	int height = hdcap->height;
-	int interlaced = hdcap->interlaced;
-
-	/*
-	 * If timings were explicitly set, report format matching those
-	 * timings instead of what was detected from the signal
-	 */
-	if (hdcap->requested_timings_present) {
-		const struct v4l2_bt_timings *bt = &hdcap->requested_timings.bt;
-
-		width = bt->width;
-		height = bt->interlaced ? bt->height / 2 : bt->height;
-		interlaced = bt->interlaced;
-	}
-
-	f->fmt.pix.width = width;
-	f->fmt.pix.height = height;
+	f->fmt.pix.width = hdcap->width;
+	f->fmt.pix.height = hdcap->height;
 	f->fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-	f->fmt.pix.field = interlaced ? V4L2_FIELD_ALTERNATE : V4L2_FIELD_NONE;
-	f->fmt.pix.bytesperline = width * 2;
-	f->fmt.pix.sizeimage = f->fmt.pix.bytesperline * height;
+	f->fmt.pix.field = hdcap->interlaced ?
+		V4L2_FIELD_ALTERNATE : V4L2_FIELD_NONE;
+	f->fmt.pix.bytesperline = hdcap->bpl;
+	f->fmt.pix.sizeimage = hdcap->bpl * hdcap->height;
 	if (hdcap->input == INPUT_COMPOSITE || hdcap->input == INPUT_SVIDEO ||
 	    hdcap->mst_bt601)
 		f->fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
@@ -501,13 +490,7 @@ static int usb3hdcap_g_std(struct file *file, void *priv, v4l2_std_id *norm)
 	if (!(hdcap->input == INPUT_COMPOSITE || hdcap->input == INPUT_SVIDEO))
 		return -ENODATA;
 
-	/* try what was explicitly set, if unavailable, use detected */
-	if (hdcap->requested_std)
-		*norm = hdcap->requested_std;
-	else if (hdcap->std)
-		*norm = hdcap->std;
-	else
-		*norm = V4L2_STD_NTSC;
+	*norm = hdcap->std;
 	return 0;
 }
 
@@ -521,14 +504,28 @@ static int usb3hdcap_s_std(struct file *file, void *priv, v4l2_std_id norm)
 	if (!(norm & USB3HDCAP_V4L2_STDS))
 		return -EINVAL;
 
-	if (vb2_is_busy(&hdcap->vb2q)) {
-		v4l2_std_id cur;
+	if (norm == hdcap->std)
+		return 0;
 
-		usb3hdcap_g_std(file, priv, &cur);
-		return norm == cur ? 0 : -EBUSY;
-	}
+	if (vb2_is_busy(&hdcap->vb2q))
+		return -EBUSY;
 
-	hdcap->requested_std = norm;
+	return usb3hdcap_composite_set_std(hdcap, norm);
+}
+
+static int usb3hdcap_querystd(struct file *file, void *priv, v4l2_std_id *norm)
+{
+	struct usb3hdcap *hdcap = video_drvdata(file);
+	int ret;
+
+	if (!(hdcap->input == INPUT_COMPOSITE || hdcap->input == INPUT_SVIDEO))
+		return -ENODATA;
+
+	ret = usb3hdcap_composite_querystd(hdcap, norm);
+	if (ret < 0)
+		return ret;
+
+	hdcap->no_signal = *norm == V4L2_STD_UNKNOWN;
 	return 0;
 }
 
@@ -556,6 +553,13 @@ static bool usb3hdcap_component_timings_supported(const struct v4l2_dv_timings *
 	return false;
 }
 
+static bool usb3hdcap_hdmi_timings_supported(const struct v4l2_dv_timings *t,
+					     void *handle)
+{
+	/* The 4:2:2 line conversion works on two-pixel groups */
+	return !(t->bt.width & 1);
+}
+
 static int usb3hdcap_g_dv_timings(struct file *file, void *priv,
 				  struct v4l2_dv_timings *timings)
 {
@@ -564,13 +568,7 @@ static int usb3hdcap_g_dv_timings(struct file *file, void *priv,
 	if (!(hdcap->input == INPUT_COMPONENT || hdcap->input == INPUT_HDMI))
 		return -ENODATA;
 
-	if (!(hdcap->requested_timings_present || hdcap->detected_timings_present))
-		return -ENODATA;
-
-	if (hdcap->requested_timings_present)
-		*timings = hdcap->requested_timings;
-	else
-		*timings = hdcap->detected_timings;
+	*timings = hdcap->timings;
 	return 0;
 }
 
@@ -595,27 +593,20 @@ static int usb3hdcap_s_dv_timings(struct file *file, void *priv,
 					      usb3hdcap_component_timings_supported,
 					      hdcap);
 	else
-		valid = v4l2_valid_dv_timings(timings, &cap, NULL, NULL);
+		valid = v4l2_valid_dv_timings(timings, &cap,
+					      usb3hdcap_hdmi_timings_supported,
+					      NULL);
 
 	if (!valid)
 		return -ERANGE;
 
-	if (vb2_is_busy(&hdcap->vb2q)) {
-		const struct v4l2_dv_timings *cur = NULL;
+	if (v4l2_match_dv_timings(timings, &hdcap->timings, 0, false))
+		return 0;
 
-		if (hdcap->requested_timings_present)
-			cur = &hdcap->requested_timings;
-		else if (hdcap->detected_timings_present)
-			cur = &hdcap->detected_timings;
-
-		if (cur && v4l2_match_dv_timings(timings, cur, 0, false))
-			return 0;
+	if (vb2_is_busy(&hdcap->vb2q))
 		return -EBUSY;
-	}
 
-	hdcap->requested_timings = *timings;
-	hdcap->requested_timings_present = 1;
-	return 0;
+	return usb3hdcap_hd_set_timings(hdcap, timings);
 }
 
 static int usb3hdcap_enum_dv_timings(struct file *file, void *priv,
@@ -653,12 +644,15 @@ static int usb3hdcap_query_dv_timings(struct file *file, void *priv,
 				      struct v4l2_dv_timings *timings)
 {
 	struct usb3hdcap *hdcap = video_drvdata(file);
+	int ret;
 
-	if (!hdcap->detected_timings_present)
+	if (!(hdcap->input == INPUT_COMPONENT || hdcap->input == INPUT_HDMI))
 		return -ENODATA;
 
-	*timings = hdcap->detected_timings;
-	return 0;
+	ret = v4l2_subdev_call(hdcap->sd_mst3367, pad, query_dv_timings, 0,
+			       timings);
+	hdcap->no_signal = ret < 0;
+	return ret;
 }
 
 static void usb3hdcap_activate_ctrls(struct usb3hdcap *hdcap,
@@ -681,33 +675,86 @@ static int usb3hdcap_g_input(struct file *file, void *priv, unsigned int *i)
 	return 0;
 }
 
+/* Everything that selecting an input changes */
+struct usb3hdcap_input_state {
+	enum usb3hdcap_input input;
+	v4l2_std_id std;
+	struct v4l2_dv_timings timings;
+	bool no_signal;
+	bool mst_bt601;
+	int width;
+	int height;
+	int interlaced;
+	int bpl;
+};
+
+static void usb3hdcap_save_input(struct usb3hdcap *hdcap,
+				 struct usb3hdcap_input_state *state)
+{
+	state->input = hdcap->input;
+	state->std = hdcap->std;
+	state->timings = hdcap->timings;
+	state->no_signal = hdcap->no_signal;
+	state->mst_bt601 = hdcap->mst_bt601;
+	state->width = hdcap->width;
+	state->height = hdcap->height;
+	state->interlaced = hdcap->interlaced;
+	state->bpl = hdcap->bpl;
+}
+
+static void usb3hdcap_restore_input(struct usb3hdcap *hdcap,
+				    const struct usb3hdcap_input_state *state)
+{
+	hdcap->input = state->input;
+	hdcap->std = state->std;
+	hdcap->timings = state->timings;
+	hdcap->no_signal = state->no_signal;
+	hdcap->mst_bt601 = state->mst_bt601;
+	hdcap->width = state->width;
+	hdcap->height = state->height;
+	hdcap->interlaced = state->interlaced;
+	hdcap->bpl = state->bpl;
+}
+
+static int usb3hdcap_init_input(struct usb3hdcap *hdcap)
+{
+	int ret;
+
+	ret = usb3hdcap_hw_init(hdcap);
+	hdcap->hw_inited = !ret;
+	if (ret < 0)
+		return ret;
+
+	usb3hdcap_activate_ctrls(hdcap, hdcap->input);
+
+	if (hdcap->input == INPUT_COMPOSITE || hdcap->input == INPUT_SVIDEO)
+		hdcap->video_dev.tvnorms = USB3HDCAP_V4L2_STDS;
+	else
+		hdcap->video_dev.tvnorms = 0;
+
+	return 0;
+}
+
 static int usb3hdcap_s_input(struct file *file, void *priv, unsigned int i)
 {
 	struct usb3hdcap *hdcap = video_drvdata(file);
-	enum usb3hdcap_input old_input = hdcap->input;
+	struct usb3hdcap_input_state old;
 	int ret;
 
 	if (i > INPUT_HDMI)
 		return -EINVAL;
 	if (vb2_is_busy(&hdcap->vb2q))
-		return -EBUSY;
+		return i == hdcap->input ? 0 : -EBUSY;
 
+	usb3hdcap_save_input(hdcap, &old);
 	hdcap->input = i;
 
-	ret = usb3hdcap_hw_init(hdcap);
+	ret = usb3hdcap_init_input(hdcap);
 	if (ret < 0) {
-		hdcap->input = old_input;
-		hdcap->hw_inited = 0;
+		/* the hardware is in an unknown state, STREAMON will fail */
+		usb3hdcap_restore_input(hdcap, &old);
 		return ret;
 	}
-
-	hdcap->hw_inited = 1;
-	usb3hdcap_activate_ctrls(hdcap, i);
-
-	if (i == INPUT_COMPOSITE || i == INPUT_SVIDEO)
-		hdcap->video_dev.tvnorms = USB3HDCAP_V4L2_STDS;
-	else
-		hdcap->video_dev.tvnorms = 0;
 
 	return 0;
 }
@@ -735,8 +782,8 @@ static void fill_timeperframe(struct usb3hdcap *hdcap, struct v4l2_fract *tf)
 	 * clear on what to do, but adv7180.c does it this way
 	 */
 
-	if (hdcap->detected_timings_present) {
-		const struct v4l2_bt_timings *bt = &hdcap->detected_timings.bt;
+	if (hdcap->input == INPUT_COMPONENT || hdcap->input == INPUT_HDMI) {
+		const struct v4l2_bt_timings *bt = &hdcap->timings.bt;
 		u32 htotal = V4L2_DV_BT_FRAME_WIDTH(bt);
 		u32 vtotal = V4L2_DV_BT_FRAME_HEIGHT(bt);
 
@@ -814,32 +861,6 @@ static int usb3hdcap_log_status(struct file *file, void *priv)
 	return 0;
 }
 
-static int usb3hdcap_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
-{
-	switch (ctrl->id) {
-	case V4L2_CID_DV_RX_POWER_PRESENT:
-		ctrl->val = 1;
-		return 0;
-	default:
-		return -EINVAL;
-	}
-}
-
-static const struct v4l2_ctrl_ops usb3hdcap_ctrl_ops = {
-	.g_volatile_ctrl = usb3hdcap_g_volatile_ctrl,
-};
-
-static int usb3hdcap_subscribe_event(struct v4l2_fh *fh,
-				     const struct v4l2_event_subscription *sub)
-{
-	switch (sub->type) {
-	case V4L2_EVENT_SOURCE_CHANGE:
-		return v4l2_src_change_event_subscribe(fh, sub);
-	default:
-		return v4l2_ctrl_subscribe_event(fh, sub);
-	}
-}
-
 static const struct v4l2_ioctl_ops usb3hdcap_ioctl_ops = {
 	.vidioc_querycap = usb3hdcap_querycap,
 	.vidioc_enum_input = usb3hdcap_enum_input,
@@ -849,6 +870,7 @@ static const struct v4l2_ioctl_ops usb3hdcap_ioctl_ops = {
 	.vidioc_s_fmt_vid_cap = usb3hdcap_fmt_vid_cap,
 	.vidioc_g_std = usb3hdcap_g_std,
 	.vidioc_s_std = usb3hdcap_s_std,
+	.vidioc_querystd = usb3hdcap_querystd,
 	.vidioc_g_dv_timings = usb3hdcap_g_dv_timings,
 	.vidioc_s_dv_timings = usb3hdcap_s_dv_timings,
 	.vidioc_enum_dv_timings = usb3hdcap_enum_dv_timings,
@@ -868,18 +890,45 @@ static const struct v4l2_ioctl_ops usb3hdcap_ioctl_ops = {
 	.vidioc_create_bufs = vb2_ioctl_create_bufs,
 	.vidioc_qbuf = vb2_ioctl_qbuf,
 	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
 	.vidioc_streamon = vb2_ioctl_streamon,
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 
-	.vidioc_subscribe_event = usb3hdcap_subscribe_event,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
+
+static int usb3hdcap_open(struct file *file)
+{
+	struct usb3hdcap *hdcap = video_drvdata(file);
+	int ret;
+
+	if (mutex_lock_interruptible(&hdcap->lock))
+		return -ERESTARTSYS;
+
+	if (!hdcap->usb_dev) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	ret = v4l2_fh_open(file);
+	if (ret < 0)
+		goto unlock;
+
+	/* For applications that never call S_INPUT... */
+	if (v4l2_fh_is_singular_file(file) && !hdcap->hw_inited)
+		usb3hdcap_init_input(hdcap);
+
+unlock:
+	mutex_unlock(&hdcap->lock);
+	return ret;
+}
 
 static const struct v4l2_file_operations usb3hdcap_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
-	.open = v4l2_fh_open,
+	.open = usb3hdcap_open,
 	.release = vb2_fop_release,
 	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
@@ -915,39 +964,32 @@ static int video_init(struct usb3hdcap *hdcap)
 {
 	int ret;
 
-	mutex_init(&hdcap->v4l2_lock);
-	mutex_init(&hdcap->vb2q_lock);
+	mutex_init(&hdcap->lock);
 	mutex_init(&hdcap->mcu_lock);
 	spin_lock_init(&hdcap->buflock);
 	INIT_LIST_HEAD(&hdcap->bufs);
 
 	hdcap->vb2q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	hdcap->vb2q.io_modes = VB2_MMAP | VB2_USERPTR | VB2_READ;
+	hdcap->vb2q.io_modes = VB2_MMAP | VB2_DMABUF | VB2_READ;
 	hdcap->vb2q.drv_priv = hdcap;
 	hdcap->vb2q.buf_struct_size = sizeof(struct hdcap_buf);
 	hdcap->vb2q.ops = &usb3hdcap_vb2_ops;
 	hdcap->vb2q.mem_ops = &vb2_vmalloc_memops;
 	hdcap->vb2q.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	hdcap->vb2q.min_queued_buffers = 2;
-	hdcap->vb2q.lock = &hdcap->vb2q_lock;
+	hdcap->vb2q.lock = &hdcap->lock;
 	ret = vb2_queue_init(&hdcap->vb2q);
 	if (ret < 0) {
 		dev_warn(hdcap->dev, "Could not initialize videobuf2 queue\n");
 		return ret;
 	}
 
-	v4l2_ctrl_handler_init(&hdcap->ctrl, 1);
-	hdcap->ctrl_rx_power = v4l2_ctrl_new_std(&hdcap->ctrl,
-						 &usb3hdcap_ctrl_ops,
-						 V4L2_CID_DV_RX_POWER_PRESENT,
-						 0, 1, 0, 1);
-	if (hdcap->ctrl_rx_power)
-		hdcap->ctrl_rx_power->flags |= V4L2_CTRL_FLAG_VOLATILE |
-						V4L2_CTRL_FLAG_READ_ONLY;
+	/* 5 controls inherited from tw9900.c */
+	v4l2_ctrl_handler_init(&hdcap->ctrl, 5);
 	ret = hdcap->ctrl.error;
 	if (ret < 0) {
 		dev_warn(hdcap->dev, "Could not initialize controls\n");
-		goto ctrl_fail;
+		goto v4l2_fail;
 	}
 
 	hdcap->v4l2_dev.ctrl_handler = &hdcap->ctrl;
@@ -982,7 +1024,7 @@ static int video_init(struct usb3hdcap *hdcap)
 	hdcap->video_dev.ioctl_ops = &usb3hdcap_ioctl_ops;
 	hdcap->video_dev.tvnorms = USB3HDCAP_V4L2_STDS;
 	hdcap->video_dev.queue = &hdcap->vb2q;
-	hdcap->video_dev.lock = &hdcap->v4l2_lock;
+	hdcap->video_dev.lock = &hdcap->lock;
 	hdcap->video_dev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE |
 				  V4L2_CAP_STREAMING;
 	video_set_drvdata(&hdcap->video_dev, hdcap);
@@ -998,16 +1040,15 @@ static int video_init(struct usb3hdcap *hdcap)
 	return 0;
 
 subdev_fail:
-	v4l2_ctrl_handler_free(&hdcap->ctrl);
+	v4l2_device_unregister(&hdcap->v4l2_dev);
 	i2c_del_adapter(&hdcap->i2c_adap);
+	goto v4l2_fail;
 
 vdev_fail:
 	v4l2_device_unregister(&hdcap->v4l2_dev);
 
 v4l2_fail:
 	v4l2_ctrl_handler_free(&hdcap->ctrl);
-
-ctrl_fail:
 	return ret;
 }
 
@@ -1035,7 +1076,7 @@ static int usb3hdcap_probe(struct usb_interface *intf,
 	hdcap->dev = dev;
 	hdcap->usb_dev = usb_get_dev(interface_to_usbdev(intf));
 	hdcap->input = INPUT_COMPOSITE;
-	hdcap->std = 0;
+	hdcap->std = V4L2_STD_NTSC;
 	hdcap->width = SD_WIDTH;
 	hdcap->height = NTSC_HEIGHT / 2;
 	hdcap->bpl = DEFAULT_BPL;
@@ -1076,11 +1117,12 @@ static void usb3hdcap_disconnect(struct usb_interface *intf)
 	usb3hdcap_audio_free(hdcap);
 	v4l2_device_disconnect(&hdcap->v4l2_dev);
 
-	/* the sub-devices stay around until release and may still do I2C */
+	mutex_lock(&hdcap->lock);
 	i2c_lock_bus(&hdcap->i2c_adap, I2C_LOCK_ROOT_ADAPTER);
 	usb_put_dev(hdcap->usb_dev);
 	hdcap->usb_dev = NULL;
 	i2c_unlock_bus(&hdcap->i2c_adap, I2C_LOCK_ROOT_ADAPTER);
+	mutex_unlock(&hdcap->lock);
 
 	/* hdcap is freed by usb3hdcap_release when last user closes fd */
 	v4l2_device_put(&hdcap->v4l2_dev);

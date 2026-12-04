@@ -6,7 +6,6 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
-#include <linux/vmalloc.h>
 #include <media/v4l2-ctrls.h>
 #include <media/videobuf2-v4l2.h>
 
@@ -109,6 +108,11 @@ static void process_video_line(struct usb3hdcap *hdcap, const u8 *video)
 		hdcap->frame_line = 0;
 		if (!hdcap->cur_buf)
 			hdcap->cur_buf = get_next_buf(hdcap);
+		/* Dropping a field ends the frame */
+		if (!hdcap->cur_buf && hdcap->top_done) {
+			hdcap->top_done = 0;
+			hdcap->sequence++;
+		}
 	}
 	hdcap->was_blanking = blanking;
 
@@ -219,17 +223,15 @@ static void usb3hdcap_iso_cb(struct urb *urb)
 		if (status != 0 || len == 0)
 			continue;
 
-		if (hdcap->parse_len + len > PARSE_BUF_SIZE) {
+		if (hdcap->parse_len + len > hdcap->parse_buf_size)
 			hdcap->parse_len = 0;
-			continue;
-		}
 
 		memcpy(hdcap->parse_buf + hdcap->parse_len, data, len);
 		hdcap->parse_len += len;
 		hdcap->iso_bytes += len;
-	}
 
-	process_data(hdcap);
+		process_data(hdcap);
+	}
 
 resubmit:
 	ret = usb_submit_urb(urb, GFP_ATOMIC);
@@ -305,40 +307,10 @@ static int usb3hdcap_alloc_urbs(struct usb3hdcap *hdcap)
 	return -ENOMEM;
 }
 
-/* Returns true if every queued buffer can hold a frame of the current format */
-static bool usb3hdcap_bufs_fit(struct usb3hdcap *hdcap)
-{
-	unsigned long img_size = hdcap->bpl * hdcap->height;
-	struct hdcap_buf *buf;
-	unsigned long flags;
-	bool fit = true;
-
-	spin_lock_irqsave(&hdcap->buflock, flags);
-	list_for_each_entry(buf, &hdcap->bufs, list) {
-		if (vb2_plane_size(&buf->vb.vb2_buf, 0) < img_size) {
-			fit = false;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&hdcap->buflock, flags);
-
-	return fit;
-}
-
-static void usb3hdcap_stop(struct usb3hdcap *hdcap,
-			   enum vb2_buffer_state buf_state)
+static void usb3hdcap_return_bufs(struct usb3hdcap *hdcap,
+				  enum vb2_buffer_state buf_state)
 {
 	unsigned long flags;
-
-	/* usb_dev is already NULL if this stop came from a disconnect */
-	if (hdcap->usb_dev)
-		usb_set_interface(hdcap->usb_dev, 0, 0);
-
-	usb3hdcap_free_urbs(hdcap);
-
-	if (hdcap->usb_dev &&
-	    (hdcap->input == INPUT_COMPOSITE || hdcap->input == INPUT_SVIDEO))
-		v4l2_subdev_call(hdcap->sd_tw9900, video, s_stream, 0);
 
 	/* Return any in-progress buffer */
 	if (hdcap->cur_buf) {
@@ -354,8 +326,20 @@ static void usb3hdcap_stop(struct usb3hdcap *hdcap,
 		vb2_buffer_done(&buf->vb.vb2_buf, buf_state);
 	}
 	spin_unlock_irqrestore(&hdcap->buflock, flags);
+}
 
-	vfree(hdcap->parse_buf);
+static void usb3hdcap_stop(struct usb3hdcap *hdcap,
+			   enum vb2_buffer_state buf_state)
+{
+	usb3hdcap_free_urbs(hdcap);
+	usb_set_interface(hdcap->usb_dev, 0, 0);
+
+	if (hdcap->input == INPUT_COMPOSITE || hdcap->input == INPUT_SVIDEO)
+		v4l2_subdev_call(hdcap->sd_tw9900, video, s_stream, 0);
+
+	usb3hdcap_return_bufs(hdcap, buf_state);
+
+	kvfree(hdcap->parse_buf);
 	hdcap->parse_buf = NULL;
 }
 
@@ -366,33 +350,11 @@ static int usb3hdcap_start(struct usb3hdcap *hdcap)
 	int k, ret, alt;
 
 	if (!hdcap->hw_inited) {
-		ret = usb3hdcap_hw_init(hdcap);
-		if (ret < 0) {
-			dev_err(hdcap->dev, "open: hw_init failed: %d\n", ret);
-			goto fail;
-		}
-		hdcap->hw_inited = 1;
-	}
-
-	/*
-	 * Avoids this super edge case:
-	 * 1. HDMI or component selected with a mode detected
-	 * 2. s_input fails because of no signal, input reverts, hw_inited = 0
-	 * 3. The application does REQBUFS for the original size
-	 * 4. The source has switched to a larger mode and STREAMON redetects
-	 */
-	if (!usb3hdcap_bufs_fit(hdcap)) {
-		dev_err(hdcap->dev, "buffers too small for %dx%d\n",
-			hdcap->width, hdcap->height);
-		ret = -EINVAL;
+		/* the last attempt to set up the input failed */
+		ret = -EIO;
 		goto fail;
 	}
 
-	hdcap->parse_buf = vzalloc(PARSE_BUF_SIZE);
-	if (!hdcap->parse_buf) {
-		ret = -ENOMEM;
-		goto fail;
-	}
 	hdcap->parse_len = 0;
 	hdcap->frame_line = 0;
 	hdcap->synced = 0;
@@ -437,6 +399,13 @@ static int usb3hdcap_start(struct usb3hdcap *hdcap)
 	mult = USB_SS_MULT(ep->ss_ep_comp.bmAttributes);
 	hdcap->iso_size = maxp * (burst + 1) * mult;
 
+	hdcap->parse_buf_size = hdcap->iso_size + SAV_LEN + hdcap->bpl;
+	hdcap->parse_buf = kvmalloc(hdcap->parse_buf_size, GFP_KERNEL);
+	if (!hdcap->parse_buf) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+
 	ret = usb3hdcap_alloc_urbs(hdcap);
 	if (ret < 0)
 		goto fail;
@@ -450,7 +419,6 @@ static int usb3hdcap_start(struct usb3hdcap *hdcap)
 	return 0;
 
 fail:
-	/* vb2 requires queued buffers to be returned as QUEUED on failure */
 	usb3hdcap_stop(hdcap, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
@@ -477,18 +445,22 @@ static int usb3hdcap_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	return 0;
 }
 
+static int usb3hdcap_buf_prepare(struct vb2_buffer *vb)
+{
+	struct usb3hdcap *hdcap = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb2_plane_size(vb, 0) < hdcap->bpl * hdcap->height)
+		return -EINVAL;
+
+	return 0;
+}
+
 static void usb3hdcap_buf_queue(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct usb3hdcap *hdcap = vb2_get_drv_priv(vb->vb2_queue);
 	struct hdcap_buf *buf = container_of(vbuf, struct hdcap_buf, vb);
 	unsigned long flags;
-
-	if (!hdcap->usb_dev) {
-		dev_warn(hdcap->dev, "buf_queue: usb_dev is NULL\n");
-		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
-		return;
-	}
 
 	spin_lock_irqsave(&hdcap->buflock, flags);
 	list_add_tail(&buf->list, &hdcap->bufs);
@@ -500,8 +472,9 @@ static int usb3hdcap_start_streaming(struct vb2_queue *vq, unsigned int count)
 	struct usb3hdcap *hdcap = vb2_get_drv_priv(vq);
 	int ret;
 
+	/* read() on fd that outlived the disconnect */
 	if (!hdcap->usb_dev) {
-		dev_err(hdcap->dev, "start_streaming: usb_dev is NULL\n");
+		usb3hdcap_return_bufs(hdcap, VB2_BUF_STATE_QUEUED);
 		return -ENODEV;
 	}
 
@@ -519,6 +492,7 @@ static void usb3hdcap_stop_streaming(struct vb2_queue *vq)
 
 const struct vb2_ops usb3hdcap_vb2_ops = {
 	.queue_setup = usb3hdcap_queue_setup,
+	.buf_prepare = usb3hdcap_buf_prepare,
 	.buf_queue = usb3hdcap_buf_queue,
 	.start_streaming = usb3hdcap_start_streaming,
 	.stop_streaming = usb3hdcap_stop_streaming,

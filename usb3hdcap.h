@@ -115,7 +115,6 @@ enum usb3hdcap_input {
  */
 #define SAV_LEN        4
 #define MARKER_LEN     4
-#define PARSE_BUF_SIZE (2 * 1024 * 1024)
 
 /* BT.656 SAV XY bits */
 #define BT656_F_BIT 0x40
@@ -143,12 +142,12 @@ struct usb3hdcap {
 	struct v4l2_ctrl *ctrl_saturation;
 	struct v4l2_ctrl *ctrl_hue;
 	struct v4l2_ctrl *ctrl_sharpness;
-	struct v4l2_ctrl *ctrl_rx_power;
 
-	/* protects V4L2 ioctls and device state */
-	struct mutex v4l2_lock;
-	/* protects videobuf2 queue operations */
-	struct mutex vb2q_lock;
+	/*
+	 * Serializes V4L2 ioctls, videobuf2 queue operations and device
+	 * state. Also taken on disconnect to clear usb_dev.
+	 */
+	struct mutex lock;
 	/* serializes write then read for XCAPTURE-1 */
 	struct mutex mcu_lock;
 
@@ -163,10 +162,12 @@ struct usb3hdcap {
 	/* frame tracking */
 	unsigned int sequence;
 
-	/* input selection + format */
 	enum usb3hdcap_input input;
+	/* current standard, composite and S-Video only */
 	v4l2_std_id std;
-	v4l2_std_id requested_std;
+	/* current timings, component and HDMI only */
+	struct v4l2_dv_timings timings;
+	bool no_signal;
 	int width;
 	int height;
 	int interlaced;
@@ -174,6 +175,7 @@ struct usb3hdcap {
 
 	/* stream parser state */
 	u8 *parse_buf;
+	int parse_buf_size;
 	int parse_len;
 	struct hdcap_buf *cur_buf;
 	int frame_line;
@@ -190,10 +192,6 @@ struct usb3hdcap {
 	/* MST3367 state */
 	int mst_current_bank;
 	bool mst_bt601;
-	struct v4l2_dv_timings detected_timings;
-	int detected_timings_present;
-	struct v4l2_dv_timings requested_timings;
-	int requested_timings_present;
 
 	/* ALSA audio */
 	struct snd_card *snd;
@@ -210,21 +208,22 @@ struct usb3hdcap {
 };
 
 /* USB control helpers (usb3hdcap-core.c) */
-int vendor_out(struct usb3hdcap *hdcap, u8 request, u16 value, u16 index,
-	       u8 *data, u16 len);
 int u3hc_i2c_write(struct usb3hdcap *hdcap, u8 addr, u8 reg, u8 val);
 int u3hc_i2c_read(struct usb3hdcap *hdcap, u8 addr, u8 reg);
 int u3hc_i2c_rmw(struct usb3hdcap *hdcap, u8 addr, u8 reg, u8 mask, u8 bits);
-int usb3hdcap_hw_init(struct usb3hdcap *hdcap);
 
 /* Composite (usb3hdcap-composite.c) */
 int usb3hdcap_composite_register(struct usb3hdcap *hdcap);
 int usb3hdcap_composite_init(struct usb3hdcap *hdcap);
+int usb3hdcap_composite_querystd(struct usb3hdcap *hdcap, v4l2_std_id *std);
+int usb3hdcap_composite_set_std(struct usb3hdcap *hdcap, v4l2_std_id std);
 
 /* HDMI + Component (usb3hdcap-hdmi.c) */
 int usb3hdcap_hdmi_register(struct usb3hdcap *hdcap);
 int usb3hdcap_hdmi_init(struct usb3hdcap *hdcap);
 int usb3hdcap_component_init(struct usb3hdcap *hdcap);
+int usb3hdcap_hd_set_timings(struct usb3hdcap *hdcap,
+			     struct v4l2_dv_timings *timings);
 void usb3hdcap_hdmi_hotplug(struct usb3hdcap *hdcap, bool hotplug);
 
 /* Video/streaming (usb3hdcap-video.c) */

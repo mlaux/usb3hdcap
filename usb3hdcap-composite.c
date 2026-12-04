@@ -110,59 +110,58 @@ int usb3hdcap_composite_register(struct usb3hdcap *hdcap)
 	return 0;
 }
 
-/* Detect PAL vs NTSC from TW9900 auto-detection result */
-static void usb3hdcap_detect_std(struct usb3hdcap *hdcap)
+int usb3hdcap_composite_querystd(struct usb3hdcap *hdcap, v4l2_std_id *std)
 {
 	v4l2_std_id detected = V4L2_STD_UNKNOWN;
 	int ret;
 
+	*std = V4L2_STD_UNKNOWN;
+
 	ret = v4l2_subdev_call(hdcap->sd_tw9900, video, querystd, &detected);
-	if (ret == -ETIMEDOUT) {
-		dev_warn(hdcap->dev, "Detection not done, using NTSC\n");
-		hdcap->std = V4L2_STD_NTSC;
-	} else if (detected & V4L2_STD_NTSC) {
-		hdcap->std = V4L2_STD_NTSC;
-		dev_info(hdcap->dev, "NTSC detected\n");
-	} else if (detected & V4L2_STD_PAL) {
-		hdcap->std = V4L2_STD_PAL;
-		dev_info(hdcap->dev, "PAL detected\n");
-	} else { /* not sure if this will be hit, because others are disabled */
-		hdcap->std = V4L2_STD_NTSC;
-		dev_info(hdcap->dev, "Non-PAL/NTSC detected\n");
-	}
+	if (ret == -ETIMEDOUT)
+		return 0;
+	if (ret < 0)
+		return ret;
 
-	v4l2_subdev_call(hdcap->sd_tw9900, video, s_std, hdcap->std);
-
-	hdcap->detected_timings_present = 0;
+	if (detected & V4L2_STD_NTSC)
+		*std = V4L2_STD_NTSC;
+	else if (detected & V4L2_STD_PAL)
+		*std = V4L2_STD_PAL;
+	return 0;
 }
 
-/* Detect 240p/288p vs 480i/576i */
-static void usb3hdcap_detect_size(struct usb3hdcap *hdcap)
+/* Make std the current standard and derive the capture format from it */
+int usb3hdcap_composite_set_std(struct usb3hdcap *hdcap, v4l2_std_id std)
 {
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 	};
-	int ret;
-	int full_h = (hdcap->std & V4L2_STD_PAL) ? PAL_HEIGHT : NTSC_HEIGHT;
+	int full_h = (std & V4L2_STD_PAL) ? PAL_HEIGHT : NTSC_HEIGHT;
 	int half_h = full_h / 2;
+	int ret;
 
+	ret = v4l2_subdev_call(hdcap->sd_tw9900, video, s_std, std);
+	if (ret < 0)
+		return ret;
+
+	hdcap->std = std;
 	hdcap->width = SD_WIDTH;
 	hdcap->height = half_h;
 	hdcap->bpl = hdcap->width * 2;
 
-	/* the TW9900 reports a half height frame if the source is progressive */
 	ret = v4l2_subdev_call(hdcap->sd_tw9900, pad, get_fmt, NULL, &fmt);
-	if (ret >= 0 && fmt.format.height == half_h) {
-		hdcap->interlaced = 0;
-		dev_info(hdcap->dev, "%dp detected\n", half_h);
-	} else {
-		hdcap->interlaced = 1;
-		dev_info(hdcap->dev, "%di detected\n", full_h);
-	}
+	hdcap->interlaced = !(ret >= 0 && fmt.format.height == half_h);
+
+	dev_dbg(hdcap->dev, "%s %d%s\n",
+		(std & V4L2_STD_PAL) ? "PAL" : "NTSC",
+		hdcap->interlaced ? full_h : half_h,
+		hdcap->interlaced ? "i" : "p");
+	return 0;
 }
 
 int usb3hdcap_composite_init(struct usb3hdcap *hdcap)
 {
+	v4l2_std_id std = V4L2_STD_UNKNOWN;
 	int k, ret;
 	u32 status = 0;
 
@@ -190,20 +189,24 @@ int usb3hdcap_composite_init(struct usb3hdcap *hdcap)
 		ret = v4l2_subdev_call(hdcap->sd_tw9900, video, g_input_status,
 				       &status);
 		if (ret >= 0 && !status) {
-			dev_info(hdcap->dev, "Signal locked (%d ms)\n", k * 100);
+			dev_dbg(hdcap->dev, "Signal locked (%d ms)\n", k * 100);
 			break;
 		}
 		msleep(100);
 	}
 
-	if (k == 10) {
-		dev_err(hdcap->dev, "No signal lock after 1s (last status=0x%02x)\n",
+	if (k < 10) {
+		ret = usb3hdcap_composite_querystd(hdcap, &std);
+		if (ret < 0)
+			return ret;
+	} else {
+		dev_dbg(hdcap->dev, "No signal lock after 1s (status=0x%02x)\n",
 			status);
-		return -ETIMEDOUT;
 	}
 
-	usb3hdcap_detect_std(hdcap);
-	usb3hdcap_detect_size(hdcap);
+	hdcap->no_signal = std == V4L2_STD_UNKNOWN;
+	if (hdcap->no_signal)
+		std = V4L2_STD_NTSC;
 
-	return 0;
+	return usb3hdcap_composite_set_std(hdcap, std);
 }
