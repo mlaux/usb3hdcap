@@ -93,12 +93,45 @@ enum usb3hdcap_input {
 #define XCAPTURE1_PID 0xf531
 
 /* Vendor request codes */
-#define REQ_I2C    0xc0
-#define REQ_GPIO   0xc1
-#define REQ_INIT   0xc2
-#define REQ_WATCH  0xc6
-#define REQ_UNK_C7 0xc7
-#define REQ_UNK_EC 0xec
+#define REQ_I2C          0xc0
+#define REQ_GPIO         0xc1
+#define REQ_INIT         0xc2
+#define REQ_WATCH        0xc6
+#define REQ_SET_I2C_RATE 0xc7 /* in kHz */
+#define REQ_UNK_EC       0xec
+
+#define FX3_GPIO_OUT_LOW   0
+#define FX3_GPIO_OUT_HIGH  BIT(8)
+#define FX3_GPIO_CLAIM     BIT(14)
+#define FX3_GPIO_IN        BIT(15)
+
+#define FX3_GPIO_BOARD_RESET 45 /* active low */
+#define FX3_GPIO_MCU_WAKE    52
+#define FX3_GPIO_MCU_READY   57
+
+/*
+ * Data goes in 0x00/0x01, direction goes in 0x10/0x11 (1 = input)
+ * Pin number = port * 8 + bit
+ */
+#define CPLD_REG_GPIO_DATA(pin) (0x00 + ((pin) >> 3))
+#define CPLD_REG_GPIO_DIR(pin)  (0x10 + ((pin) >> 3))
+
+#define CPLD_GPIO_UNK0       0
+#define CPLD_GPIO_AUDIO_SEL  1 /* XCAPTURE-1 only */
+#define CPLD_GPIO_HPD_A      8 /* active low, USB3HDCAP only */
+#define CPLD_GPIO_HPD_B      9 /* active low, XCAPTURE-1 only */
+
+#define CPLD_REG_ROUTING       0x20
+/*
+ * bit 0 capture enable
+ * bit 2 audio enable
+ * bit 4 audio source (1 CS53L21, 0 HDMI embedded)
+ * bit 5 video source (1 TW9900, 0 MST3367)
+ * bit 6 "SD mode" (TW9900, or SDI with height=240/288)
+ */
+#define CPLD_ROUTING_HDMI      0x05
+#define CPLD_ROUTING_COMPONENT 0x15
+#define CPLD_ROUTING_TW9900    0x75
 
 /* Isochronous transfer parameters */
 #define EP_VIDEO     0x83
@@ -211,6 +244,7 @@ struct usb3hdcap {
 int u3hc_i2c_write(struct usb3hdcap *hdcap, u8 addr, u8 reg, u8 val);
 int u3hc_i2c_read(struct usb3hdcap *hdcap, u8 addr, u8 reg);
 int u3hc_i2c_rmw(struct usb3hdcap *hdcap, u8 addr, u8 reg, u8 mask, u8 bits);
+int u3hc_cpld_gpio_output(struct usb3hdcap *hdcap, unsigned int pin, bool level);
 
 /* Composite (usb3hdcap-composite.c) */
 int usb3hdcap_composite_register(struct usb3hdcap *hdcap);

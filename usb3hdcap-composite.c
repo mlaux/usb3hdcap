@@ -169,14 +169,10 @@ int usb3hdcap_composite_init(struct usb3hdcap *hdcap)
 	v4l2_subdev_call(hdcap->sd_mst3367, video, s_routing,
 			 MST3367_INPUT_NONE, 0, 0);
 
-	/* select TW9900 input of cpld? */
-	/* from windows driver */
-	if (u3hc_i2c_read(hdcap, ADDR_CPLD, 0x3b) != 0)
-		u3hc_i2c_write(hdcap, ADDR_CPLD, 0x3b, 0x80);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x05);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x00, 0x01);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x10, hdcap->has_mcu ? 0xfc : 0xfe);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x75);
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_UNK0, 1);
+	if (hdcap->has_mcu)
+		u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_AUDIO_SEL, 1);
+	u3hc_i2c_write(hdcap, ADDR_CPLD, CPLD_REG_ROUTING, CPLD_ROUTING_TW9900);
 
 	ret = v4l2_subdev_call(hdcap->sd_tw9900, video, s_routing,
 			       hdcap->input == INPUT_SVIDEO ?

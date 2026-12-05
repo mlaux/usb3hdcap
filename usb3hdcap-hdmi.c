@@ -32,20 +32,13 @@ int usb3hdcap_hdmi_register(struct usb3hdcap *hdcap)
 
 void usb3hdcap_hdmi_hotplug(struct usb3hdcap *hdcap, bool hotplug)
 {
-	if (!hdcap->has_mcu)
-		return;
-
-	if (hotplug)
-		u3hc_i2c_rmw(hdcap, ADDR_CPLD, 0x01, 0xfd, 0x01);
-	else
-		u3hc_i2c_rmw(hdcap, ADDR_CPLD, 0x01, 0xff, 0x03);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x11, 0xfc);
+	/* 0 = disconnected, bit 8 for USB3HDCAP and bit 9 for XCAPTURE */
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_HPD_A, !(hotplug && !hdcap->has_mcu));
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_HPD_B, !(hotplug && hdcap->has_mcu));
 }
 
-static void cpld_init(struct usb3hdcap *hdcap, u8 mux_val)
+static void cpld_write_unk3b(struct usb3hdcap *hdcap, u8 val)
 {
-	int k, status;
-
 	/*
 	 * cVar3 = i2c_read(param_1,0x98,0x3b,0);
 	 * if (cVar3 != '\0') {
@@ -61,33 +54,8 @@ static void cpld_init(struct usb3hdcap *hdcap, u8 mux_val)
 	 *   }
 	 * }
 	 */
-
 	if (u3hc_i2c_read(hdcap, ADDR_CPLD, 0x3b) != 0)
-		u3hc_i2c_write(hdcap, ADDR_CPLD, 0x3b, mux_val);
-
-	/*
-	 * local_res8[0] = '\x05';
-	 * i2c_write(param_1,0x98,0x20,local_res8,1);
-	 * cVar3 = FUN_140226fc4(param_1);
-	 * local_res8[0] = '\x01';
-	 * i2c_write(param_1,0x98,0,local_res8,1);
-	 * local_res8[0] = (-(cVar3 != '\0') & 0xfeU) - 2;
-	 * i2c_write(param_1,0x98,0x10,local_res8,1);
-	 */
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x05);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x00, 0x01);
-
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x10, hdcap->has_mcu ? 0xfc : 0xfe);
-
-	for (k = 0; k < 50; k++) {
-		status = u3hc_i2c_read(hdcap, ADDR_CPLD, 0x01);
-		if (status >= 0x03)
-			break;
-		msleep(20);
-	}
-
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x01, hdcap->has_mcu ? 0x03 : 0x02);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x11, 0xfc);
+		u3hc_i2c_write(hdcap, ADDR_CPLD, 0x3b, val);
 }
 
 /* Make timings the current timings and derive the capture format from them */
@@ -148,8 +116,11 @@ int usb3hdcap_hdmi_init(struct usb3hdcap *hdcap)
 	struct v4l2_dv_timings timings;
 	int ret;
 
-	/* CPLD init with HDMI input mux */
-	cpld_init(hdcap, 0x02);
+	cpld_write_unk3b(hdcap, 0x02);
+	u3hc_i2c_write(hdcap, ADDR_CPLD, CPLD_REG_ROUTING, CPLD_ROUTING_HDMI);
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_UNK0, 1);
+	if (hdcap->has_mcu)
+		u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_AUDIO_SEL, 0);
 
 	ret = v4l2_subdev_call(hdcap->sd_mst3367, video, s_routing,
 			       MST3367_INPUT_HDMI, 0, 0);
@@ -170,31 +141,18 @@ int usb3hdcap_component_init(struct usb3hdcap *hdcap)
 	struct v4l2_dv_timings timings;
 	int ret;
 
-	/* CPLD init with component input mux */
-	cpld_init(hdcap, 0x80);
+	cpld_write_unk3b(hdcap, 0x80);
+	u3hc_i2c_write(hdcap, ADDR_CPLD, CPLD_REG_ROUTING, CPLD_ROUTING_COMPONENT);
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_UNK0, 1);
+	if (hdcap->has_mcu)
+		u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_AUDIO_SEL, 1);
 
 	ret = v4l2_subdev_call(hdcap->sd_mst3367, video, s_routing,
 			       MST3367_INPUT_COMPONENT, 0, 0);
 	if (ret < 0)
 		return ret;
 
-	/* Component CPLD routing, bit 4 = component input? */
-	u3hc_i2c_read(hdcap, ADDR_CPLD, 0x20);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x15);
-
-	/*
-	 * Wait for ADC to stabilize, windows driver does this but might be able
-	 * to decrease wait
-	 */
-	msleep(1000);
-
-	/* Final CPLD verify */
-	u3hc_i2c_read(hdcap, ADDR_CPLD, 0x20);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x15);
-
 	usb3hdcap_hd_detect(hdcap, &timings);
-
-	u3hc_i2c_rmw(hdcap, ADDR_CPLD, 0x00, 0xff, 0x02);
 
 	return usb3hdcap_hd_set_timings(hdcap, &timings);
 }

@@ -193,15 +193,19 @@ static int mst_bank(struct mst3367 *mst, int bank)
 	return ret;
 }
 
+/* Shared init for both inputs, leaves hotplug off and no source selected */
 static void mst3367_config(struct mst3367 *mst)
 {
-	bool hotplug;
+	bool hotplug = false;
 
 	mst_bank(mst, 0x00);
 	mst3367_write(mst, 0x51, 0x80);
 	mst3367_write(mst, 0x13, 0x08);
-	/* RxTmdsHotPlug: all off */
+
+	/* RxTmdsHotPlug: off */
+	v4l2_subdev_notify(&mst->sd, MST3367_HOTPLUG, &hotplug);
 	mst3367_rmw(mst, 0xb7, 0xff, 0x02);
+
 	/* RxGeneralInit */
 	mst3367_write(mst, 0x41, 0x6f);
 	mst3367_write(mst, 0xb8, 0x00);
@@ -260,9 +264,6 @@ static void mst3367_config(struct mst3367 *mst)
 
 	mst_bank(mst, 0x00);
 
-	hotplug = false;
-	v4l2_subdev_notify(&mst->sd, MST3367_HOTPLUG, &hotplug);
-
 	mst3367_rmw(mst, 0xb7, 0xff, 0x02);
 
 	mst3367_write(mst, 0xab, 0x15); /* COLOR.RANGE */
@@ -276,18 +277,24 @@ static void mst3367_config(struct mst3367 *mst)
 	mst_bank(mst, 0x02);
 	mst3367_write(mst, 0x07, 0xf4);
 	mst3367_write(mst, 0x07, 0x04);
+}
+
+/* Select the HDMI port and let the source see hotplug */
+static void mst3367_hdmi_config(struct mst3367 *mst)
+{
+	bool hotplug = true;
 
 	/* RxSwitchSource: 0x81 = HDMI TMDS.A */
 	mst_bank(mst, 0x00);
 	mst3367_write(mst, 0x51, 0x81);
 
-	hotplug = true;
 	v4l2_subdev_notify(&mst->sd, MST3367_HOTPLUG, &hotplug);
-
 	mst3367_rmw(mst, 0xb7, 0xfd, 0x00);
-	msleep(200);
+}
 
-	/* FUN_00016640: RxHdmiInit / BT.656 output enable */
+/* FUN_00016640: RxHdmiInit / BT.656 output enable */
+static void mst3367_output_enable(struct mst3367 *mst)
+{
 	mst_bank(mst, 0x02);
 	mst3367_rmw(mst, 0x01, 0x0f, 0x60);
 	mst3367_rmw(mst, 0x04, 0xff, 0x01);
@@ -302,6 +309,7 @@ static void mst3367_config(struct mst3367 *mst)
 
 	mst3367_rmw(mst, 0x00, 0x7f, 0x00);
 	mst_bank(mst, 0x00);
+	mst3367_write(mst, 0xe2, 0x00);
 }
 
 /* Identity CSC for component YPbPr */
@@ -581,16 +589,6 @@ static const struct v4l2_dv_timings *match_hdmi_timing(int hactive, int vtotal,
 	return best;
 }
 
-static void mst3367_enable_auto_position(struct mst3367 *mst)
-{
-	mst_bank(mst, 0x00);
-	mst3367_write(mst, 0xe2, 0x80);
-	/* report the digital DE window */
-	mst3367_write(mst, 0xe3, 0x08);
-	/* position threshold */
-	mst3367_write(mst, 0xe4, 0x00);
-}
-
 static int hdmi_poll_signal(struct mst3367 *mst,
 			    struct v4l2_dv_timings *timings)
 {
@@ -598,9 +596,6 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 	int prev_htotal = -1, prev_vtotal = -1, prev_hactive = -1;
 	int stable_count = 0;
 	int any_signal_detected = 0;
-
-	mst3367_enable_auto_position(mst);
-	msleep(100);
 
 	for (k = 0; k < 100; k++) {
 		int htotal, vtotal, hactive, vfreq, tmds_ratio;
@@ -613,9 +608,10 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 		if (status < 0)
 			continue;
 
-		if (!(status & 0x3c)) {
+		if ((status & 0x3c) != 0x3c) {
 			/* Not locked yet */
-			mst3367_enable_auto_position(mst);
+			if (status & 0x3c)
+				any_signal_detected = 1;
 			if (k % 10 == 0)
 				dev_info(mst->dev,
 					 "HDMI signal poll[%d]: lock=0x%02x (no signal)\n",
@@ -679,11 +675,6 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 			 tmds_ratio / 100, tmds_ratio % 100);
 
 		*timings = *std;
-
-		/* DISABLE AUTO POSITION */
-		mst_bank(mst, 0x00);
-		mst3367_write(mst, 0xe2, 0x00);
-
 		return 0;
 	}
 
@@ -709,7 +700,7 @@ static void mst3367_adc_config(struct mst3367 *mst)
 	mst3367_write(mst, 0x20, 0xc0);
 	mst3367_write(mst, 0x21, 0x04);
 	/* bits 5:4 = sync source: 0x30 = SOG for component */
-	mst3367_rmw(mst, 0x0e, 0xcf, 0x30);
+	mst3367_write(mst, 0x0e, 0x40);
 }
 
 static const struct component_mode *
@@ -776,6 +767,7 @@ static void component_write_scaler(struct mst3367 *mst,
 			(m->refresh_rate == 24 ||
 				m->refresh_rate == 25 ||
 				m->refresh_rate == 30);
+	int hperiod;
 
 	mst_bank(mst, 0x00);
 
@@ -807,6 +799,12 @@ static void component_write_scaler(struct mst3367 *mst,
 	mst3367_write(mst, 0x0b, 0x80);
 	mst3367_write(mst, 0x0c, 0x60);
 	mst3367_write(mst, 0x0d, 0x80);
+
+	/* scale ADC sample rate to H period */
+	hperiod = ((mst3367_read(mst, 0x57) & 0x3f) << 8) |
+		mst3367_read(mst, 0x58);
+	mst3367_write(mst, 0x11,
+		      (hperiod < 0x401 ? 0x400 : hperiod) >> 7);
 
 	/* clamp offset: Y, Cb, Cr */
 	mst3367_write(mst, 0x18, 0x10);
@@ -854,60 +852,24 @@ static int component_poll_signal(struct mst3367 *mst,
 				 const struct component_mode **detected)
 {
 	const struct component_mode *mode;
-	int k, status, vtotal, hperiod, hfreq, interlaced;
+	int k, status, reg_15, vtotal, hperiod, hfreq, interlaced;
 	int signal_count = 0;
 
 	/*
 	 * RxAdcModeDetect()
-	 *   regs[0x14] & 0x90 == 0x90: H+V locked
-	 *   regs[0x14] & 0x90 == 0x80: H lock only
-	 *   regs[0x14] == 0x00 && regs[0x15] & 0x40: none
+	 *   (regs[0x14] & 0x90) == 0x90: H+V locked
+	 *   (regs[0x14] & 0x90) == 0x80: H lock only
+	 *   (regs[0x14] & 0x90) == 0x00 && (regs[0x15] & 0x40): also lock?
 	 */
 	for (k = 0; k < 100; k++) {
-		int signal_type;
-
 		mst_bank(mst, 0x00);
 
-		/* trigger timing measurement? */
-		mst3367_write(mst, 0x0e, 0x40);
-
 		status = mst3367_read(mst, 0x14);
-		mst3367_read(mst, 0x15);
-
-		/* Check signal presence from 0x14 bits 7,4 */
-		signal_type = status & 0x90;
-		if (signal_type == 0x90 || signal_type == 0x80 ||
-		    (signal_type == 0x00 && (status & 0x02)))
+		reg_15 = mst3367_read(mst, 0x15);
+		if ((status & 0x90) == 0x90 || (reg_15 & 0x40))
 			signal_count++;
 		else
 			signal_count = 0;
-
-		hperiod = ((mst3367_read(mst, 0x57) & 0x3f) << 8) |
-			   mst3367_read(mst, 0x58);
-
-		/* scale ADC sample rate to H period */
-		if (hperiod > 0)
-			mst3367_write(mst, 0x11,
-				      (hperiod < 0x401 ? 0x400 : hperiod) >> 7);
-
-		/* V period (timer counts) */
-		mst3367_read(mst, 0x59);
-		mst3367_read(mst, 0x5a);
-
-		/* V total (lines) */
-		mst3367_read(mst, 0x5b);
-		mst3367_read(mst, 0x5c);
-
-		/* H total (pixels), interlace flag */
-		mst3367_read(mst, 0x5d);
-		mst3367_read(mst, 0x5e);
-		interlaced = mst3367_read(mst, 0x5f);
-		interlaced = interlaced < 0 ? 0 : !!(interlaced & 0x02);
-
-		mst_bank(mst, 0x02);
-		mst3367_read(mst, 0x11);
-		mst3367_read(mst, 0x12);
-		mst3367_write(mst, 0x20, 0x00);
 
 		if (k % 10 == 0)
 			dev_info(mst->dev,
@@ -919,13 +881,15 @@ static int component_poll_signal(struct mst3367 *mst,
 			continue;
 		}
 
-		/* Signal stable - read vtotal and determine format */
-		mst_bank(mst, 0x00);
-		vtotal = ((mst3367_read(mst, 0x5b) & 0x07) << 8) |
-			  mst3367_read(mst, 0x5c);
-
+		/* Signal stable - determine format */
+		hperiod = ((mst3367_read(mst, 0x57) & 0x3f) << 8) |
+			   mst3367_read(mst, 0x58);
 		/* units are 0.1 kHz, ref: RxAdcModeDetect */
 		hfreq = hperiod > 0 ? 1600000 / hperiod : 0;
+		vtotal = ((mst3367_read(mst, 0x5b) & 0x07) << 8) |
+			  mst3367_read(mst, 0x5c);
+		interlaced = mst3367_read(mst, 0x5f);
+		interlaced = interlaced < 0 ? 0 : !!(interlaced & 0x02);
 
 		dev_info(mst->dev,
 			 "component locked: vtotal=%d hfreq=%d.%d kHz %s 0x14=0x%02x\n",
@@ -944,7 +908,7 @@ static int component_poll_signal(struct mst3367 *mst,
 	}
 
 	dev_err(mst->dev, "No component signal lock after 10s\n");
-	return -ENOLINK;
+	return signal_count > 0 ? -ENOLCK : -ENOLINK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -975,7 +939,10 @@ static int mst3367_s_routing(struct v4l2_subdev *sd, u32 input, u32 output,
 
 	mst3367_config(mst);
 
-	if (input == MST3367_INPUT_COMPONENT) {
+	if (input == MST3367_INPUT_HDMI) {
+		mst3367_hdmi_config(mst);
+		mst3367_output_enable(mst);
+	} else {
 		/* RxSwitchSource: 0x21 = component ADC (YPbPr) */
 		mst_bank(mst, 0x00);
 		mst3367_write(mst, 0x51, 0x21);

@@ -109,6 +109,19 @@ static int vendor_in(struct usb3hdcap *hdcap, u8 request, u16 value, u16 index,
 	return ret;
 }
 
+static int fx3_gpio_config(struct usb3hdcap *hdcap, u8 pin, u16 flags)
+{
+	return vendor_out(hdcap, REQ_GPIO, flags | pin, 0, NULL, 0);
+}
+
+static int fx3_gpio_get(struct usb3hdcap *hdcap, u8 pin)
+{
+	u8 level;
+	int ret = vendor_in(hdcap, REQ_GPIO, pin, 0, &level, 1);
+
+	return ret < 0 ? ret : level;
+}
+
 /* ------------------------------------------------------------------ */
 /* MCU I2C tunnel (XCAPTURE-1)                                        */
 /*                                                                    */
@@ -219,6 +232,20 @@ int u3hc_i2c_rmw(struct usb3hdcap *hdcap, u8 addr, u8 reg, u8 mask, u8 bits)
 	return u3hc_i2c_write(hdcap, addr, reg, (val & mask) | bits);
 }
 
+int u3hc_cpld_gpio_output(struct usb3hdcap *hdcap, unsigned int pin, bool level)
+{
+	u8 bit = BIT(pin & 7);
+	int ret;
+
+	ret = u3hc_i2c_rmw(hdcap, ADDR_CPLD, CPLD_REG_GPIO_DATA(pin),
+			   (u8)~bit, level ? bit : 0);
+	if (ret < 0)
+			return ret;
+
+	return u3hc_i2c_rmw(hdcap, ADDR_CPLD, CPLD_REG_GPIO_DIR(pin),
+			    (u8)~bit, 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* I2C adapter for the TW9900 and MST3367 sub-devices                 */
 /* ------------------------------------------------------------------ */
@@ -278,15 +305,12 @@ static void usb3hdcap_probe_mcu(struct usb3hdcap *hdcap)
 
 	hdcap->has_mcu = 0;
 
-	/* Assert CPLD GPIO 0x39 to wake MCU? */
-	vendor_out(hdcap, REQ_GPIO, 0xc039, 0, NULL, 0);
-	vendor_out(hdcap, REQ_GPIO, 0x4134, 0, NULL, 0);
+	fx3_gpio_config(hdcap, FX3_GPIO_MCU_READY, FX3_GPIO_CLAIM | FX3_GPIO_IN);
+	fx3_gpio_config(hdcap, FX3_GPIO_MCU_WAKE, FX3_GPIO_CLAIM | FX3_GPIO_OUT_HIGH);
 
-	/* Poll GPIO 0x39 until MCU signals ready */
 	for (k = 0; k < 50; k++) {
 		msleep(20);
-		ret = vendor_in(hdcap, REQ_GPIO, 0x39, 0, rx, 1);
-		if (ret >= 0 && rx[0] == 1)
+		if (fx3_gpio_get(hdcap, FX3_GPIO_MCU_READY) == 1)
 			break;
 	}
 	dev_dbg(hdcap->dev, "MCU freed, wait count=%d\n", k);
@@ -324,7 +348,21 @@ static void usb3hdcap_probe_mcu(struct usb3hdcap *hdcap)
 			 rx[0], rx[1], rx[2]);
 }
 
-/* Device-level init + GPIO pin state? shared between all inputs */
+static void usb3hdcap_board_reset(struct usb3hdcap *hdcap)
+{
+	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_CLAIM | FX3_GPIO_OUT_LOW);
+	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_OUT_HIGH);
+	msleep(50);
+	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_OUT_LOW);
+	msleep(50);
+	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_OUT_HIGH);
+	msleep(50);
+	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_IN);
+
+	usb3hdcap_probe_mcu(hdcap);
+}
+
+/* One-time device-level init */
 static int usb3hdcap_device_init(struct usb3hdcap *hdcap)
 {
 	bool is_xcapture =
@@ -332,11 +370,13 @@ static int usb3hdcap_device_init(struct usb3hdcap *hdcap)
 
 	if (is_xcapture) {
 		/*
-		 * XCAPTURE-1: The Windows driver reads REQ_INIT and
-		 * sends this when the read fails or returns non-zero, purpose unknown
+		 * This is some kind of obfuscated command that, if not sent, results
+		 * in the MCU firmware forcing bit 0 of MST3367 bank 0 register 0x24
+		 * to 1 on every write, which is "disable HDCP"... ref: $14022e420 in
+		 * the driver, $40006fd0 in the EZUSB firmware
 		 */
 		u8 unk_ec[] = {
-			0xb8, 0x22, 0xb1, 0xd2, 0x03, 0xc0, 0xff, 0x00, 0x00, 0xca,
+			0xb8, 0x22, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0xca,
 		};
 		u8 state = 0;
 
@@ -345,34 +385,9 @@ static int usb3hdcap_device_init(struct usb3hdcap *hdcap)
 				   unk_ec, sizeof(unk_ec));
 	}
 
-	vendor_out(hdcap, REQ_INIT,   0x0000, 0, NULL, 0);
-	vendor_out(hdcap, REQ_UNK_C7, 0x0064, 0, NULL, 0);
-	/* Windows driver does this but is always fails? */
-	/* vendor_out(hdcap, 0xc5, 0x0000, 0, NULL, 0); */
-
-	/*
-	 * just replay what the windows driver does:
-	 *	FUN_14022e3f4(param_1,0x402d);
-	 *	FUN_14022e3f4(param_1,0x12d);
-	 *	FUN_140001220(0x32);
-	 *	FUN_14022e3f4(param_1,0x2d);
-	 *	FUN_140001220(0x32);
-	 *	FUN_14022e3f4(param_1,0x12d);
-	 *	FUN_140001220(0x32);
-	 *	FUN_14022e3f4(param_1,0x802d);
-	 */
-
-	vendor_out(hdcap, REQ_GPIO, 0x402d, 0, NULL, 0);
-	vendor_out(hdcap, REQ_GPIO, 0x012d, 0, NULL, 0);
-	msleep(50);
-	vendor_out(hdcap, REQ_GPIO, 0x002d, 0, NULL, 0);
-	msleep(50);
-	vendor_out(hdcap, REQ_GPIO, 0x012d, 0, NULL, 0);
-	msleep(50);
-	vendor_out(hdcap, REQ_GPIO, 0x802d, 0, NULL, 0);
-
-	if (!hdcap->has_mcu && is_xcapture)
-		usb3hdcap_probe_mcu(hdcap);
+	vendor_out(hdcap, REQ_INIT, 0x0000, 0, NULL, 0);
+	vendor_out(hdcap, REQ_SET_I2C_RATE, 0x0064, 0, NULL, 0);
+	usb3hdcap_board_reset(hdcap);
 
 	return 0;
 }
@@ -382,8 +397,9 @@ static int usb3hdcap_device_init(struct usb3hdcap *hdcap)
  * Fall back to a default if there is no signal.
  * Only fails if the hardware can't be set up.
  */
-static int usb3hdcap_hw_init(struct usb3hdcap *hdcap)
+static int usb3hdcap_reset_for_input(struct usb3hdcap *hdcap)
 {
+	usb3hdcap_board_reset(hdcap);
 	usb3hdcap_cs53l21_init(hdcap);
 
 	switch (hdcap->input) {
@@ -720,7 +736,7 @@ static int usb3hdcap_init_input(struct usb3hdcap *hdcap)
 {
 	int ret;
 
-	ret = usb3hdcap_hw_init(hdcap);
+	ret = usb3hdcap_reset_for_input(hdcap);
 	hdcap->hw_inited = !ret;
 	if (ret < 0)
 		return ret;
