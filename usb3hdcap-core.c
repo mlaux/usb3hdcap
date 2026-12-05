@@ -375,7 +375,7 @@ static int usb3hdcap_device_init(struct usb3hdcap *hdcap)
 	if (is_xcapture) {
 		/*
 		 * This is some kind of obfuscated command that, if not sent, results
-		 * in the MCU firmware forcing bit 0 of MST3367 bank 0 register 0x24
+		 * in the MCU firmware forcing bit 0 of MST3367 bank 1 register 0x24
 		 * to 1 on every write, which is "disable HDCP"... ref: $14022e420 in
 		 * the driver, $40006fd0 in the EZUSB firmware
 		 */

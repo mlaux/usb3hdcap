@@ -699,8 +699,6 @@ static void mst3367_adc_config(struct mst3367 *mst)
 	mst3367_write(mst, 0x11, 0x2d);
 	mst3367_write(mst, 0x20, 0xc0);
 	mst3367_write(mst, 0x21, 0x04);
-	/* bits 5:4 = sync source: 0x30 = SOG for component */
-	mst3367_write(mst, 0x0e, 0x40);
 }
 
 static const struct component_mode *
@@ -852,23 +850,29 @@ static int component_poll_signal(struct mst3367 *mst,
 				 const struct component_mode **detected)
 {
 	const struct component_mode *mode;
-	int k, status, reg_15, vtotal, hperiod, hfreq, interlaced;
+	int k, reg_14, reg_15, vtotal, hperiod, hfreq, interlaced;
 	int signal_count = 0;
 
 	/*
-	 * RxAdcModeDetect()
-	 *   (regs[0x14] & 0x90) == 0x90: H+V locked
-	 *   (regs[0x14] & 0x90) == 0x80: H lock only
-	 *   (regs[0x14] & 0x90) == 0x00 && (regs[0x15] & 0x40): also lock?
+	 * ref: RxAdcModeDetect()
+	 *   reg 0x14 bit 7: separate H sync detected
+	 *            bit 5: separate H sync polarity
+	 *            bit 4: separate V sync detected
+	 *            bit 2: separate V sync polarity
+	 *            bit 1: sync on green detected
+	 *   reg 0x15 bit 6: also sync on green detected (set slightly later)
 	 */
 	for (k = 0; k < 100; k++) {
+		msleep(100);
+
 		mst_bank(mst, 0x00);
 
-		status = mst3367_read(mst, 0x14);
+		reg_14 = mst3367_read(mst, 0x14);
 		reg_15 = mst3367_read(mst, 0x15);
-		if (status < 0 || reg_15 < 0)
+		if (reg_14 < 0 || reg_15 < 0)
 			continue;
-		if ((status & 0x90) == 0x90 || (status == 0 && (reg_15 & 0x40)))
+
+		if ((reg_14 & 0x02) && (reg_15 & 0x40))
 			signal_count++;
 		else
 			signal_count = 0;
@@ -876,12 +880,10 @@ static int component_poll_signal(struct mst3367 *mst,
 		if (k % 10 == 0)
 			dev_info(mst->dev,
 				 "component poll[%d]: 0x14=0x%02x count=%d\n",
-				 k, status, signal_count);
+				 k, reg_14, signal_count);
 
-		if (signal_count < 3) {
-			msleep(100);
+		if (signal_count < 3)
 			continue;
-		}
 
 		/* Signal stable - determine format */
 		hperiod = ((mst3367_read(mst, 0x57) & 0x3f) << 8) |
@@ -896,7 +898,7 @@ static int component_poll_signal(struct mst3367 *mst,
 		dev_info(mst->dev,
 			 "component locked: vtotal=%d hfreq=%d.%d kHz %s 0x14=0x%02x\n",
 			 vtotal, hfreq / 10, hfreq % 10,
-			 interlaced ? "interlaced" : "progressive", status);
+			 interlaced ? "interlaced" : "progressive", reg_14);
 
 		mode = match_component_mode(vtotal, hfreq, interlaced);
 		if (!mode) {

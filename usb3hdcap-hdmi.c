@@ -32,7 +32,7 @@ int usb3hdcap_hdmi_register(struct usb3hdcap *hdcap)
 
 void usb3hdcap_hdmi_hotplug(struct usb3hdcap *hdcap, bool hotplug)
 {
-	/* 0 = disconnected, bit 8 for USB3HDCAP and bit 9 for XCAPTURE */
+	/* 0 = pass HPD to source - bit 8 for USB3HDCAP and bit 9 for XCAPTURE */
 	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_HPD_A, !(hotplug && !hdcap->has_mcu));
 	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_HPD_B, !(hotplug && hdcap->has_mcu));
 }
