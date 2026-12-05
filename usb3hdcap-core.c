@@ -240,7 +240,7 @@ int u3hc_cpld_gpio_output(struct usb3hdcap *hdcap, unsigned int pin, bool level)
 	ret = u3hc_i2c_rmw(hdcap, ADDR_CPLD, CPLD_REG_GPIO_DATA(pin),
 			   (u8)~bit, level ? bit : 0);
 	if (ret < 0)
-			return ret;
+		return ret;
 
 	return u3hc_i2c_rmw(hdcap, ADDR_CPLD, CPLD_REG_GPIO_DIR(pin),
 			    (u8)~bit, 0);
@@ -350,6 +350,9 @@ static void usb3hdcap_probe_mcu(struct usb3hdcap *hdcap)
 
 static void usb3hdcap_board_reset(struct usb3hdcap *hdcap)
 {
+	bool is_xcapture =
+		le16_to_cpu(hdcap->usb_dev->descriptor.idProduct) == XCAPTURE1_PID;
+
 	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_CLAIM | FX3_GPIO_OUT_LOW);
 	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_OUT_HIGH);
 	msleep(50);
@@ -359,7 +362,8 @@ static void usb3hdcap_board_reset(struct usb3hdcap *hdcap)
 	msleep(50);
 	fx3_gpio_config(hdcap, FX3_GPIO_BOARD_RESET, FX3_GPIO_IN);
 
-	usb3hdcap_probe_mcu(hdcap);
+	if (is_xcapture)
+		usb3hdcap_probe_mcu(hdcap);
 }
 
 /* One-time device-level init */

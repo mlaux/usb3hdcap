@@ -866,7 +866,9 @@ static int component_poll_signal(struct mst3367 *mst,
 
 		status = mst3367_read(mst, 0x14);
 		reg_15 = mst3367_read(mst, 0x15);
-		if ((status & 0x90) == 0x90 || (reg_15 & 0x40))
+		if (status < 0 || reg_15 < 0)
+			continue;
+		if ((status & 0x90) == 0x90 || status == 0 && (reg_15 & 0x40))
 			signal_count++;
 		else
 			signal_count = 0;
