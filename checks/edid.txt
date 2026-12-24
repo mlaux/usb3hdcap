@@ -1,0 +1,33 @@
+root@miso:/sys/kernel/debug/v4l2/mst3367 7-004e/infoframes# edid-decode -I avi
+edid-decode InfoFrame (hex):
+
+82 02 0d 65 52 a8 00 10 00 00 00 00 00 00 00 00
+00
+
+----------------
+
+HDMI InfoFrame Checksum: 0x65
+
+AVI InfoFrame
+  Version: 2
+  Length: 13
+  VIC  16:  1920x1080   60.000000 Hz  16:9     67.500 kHz    148.500000 MHz
+  Y: Color Component Sample Format: YCbCr 4:4:4
+  A: Active Format Information Present: Yes
+  B: Bar Data Present: Bar Data not present
+  S: Scan Information: Composed for an underscanned display
+  C: Colorimetry: Rec. ITU-R BT.709
+  M: Picture Aspect Ratio: 16:9
+  R: Active Portion Aspect Ratio: 8
+  ITC: IT Content: No Data
+  EC: Extended Colorimetry: xvYCC601
+  Q: RGB Quantization Range: Default
+  SC: Non-Uniform Picture Scaling: No Known non-uniform scaling
+  YQ: YCC Quantization Range: Limited Range
+  CN: IT Content Type: Graphics
+  PR: Pixel Data Repetition Count: 0
+  Line Number of End of Top Bar: 0
+  Line Number of Start of Bottom Bar: 0
+  Pixel Number of End of Left Bar: 0
+  Pixel Number of Start of Right Bar: 0
+

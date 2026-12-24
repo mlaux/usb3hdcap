@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/usb.h>
+#include <linux/v4l2-dv-timings.h>
 #include <media/i2c/mst3367.h>
 #include <media/v4l2-dv-timings.h>
 
@@ -29,23 +30,15 @@ int usb3hdcap_hdmi_register(struct usb3hdcap *hdcap)
 	return 0;
 }
 
-/* XCAPTURE-1: the hot plug detect signal also has to be sent to the CPLD */
 void usb3hdcap_hdmi_hotplug(struct usb3hdcap *hdcap, bool hotplug)
 {
-	if (!hdcap->has_mcu)
-		return;
-
-	if (hotplug)
-		u3hc_i2c_rmw(hdcap, ADDR_CPLD, 0x01, 0xfd, 0x01);
-	else
-		u3hc_i2c_rmw(hdcap, ADDR_CPLD, 0x01, 0xff, 0x03);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x11, 0xfc);
+	/* 0 = pass HPD to source - bit 8 for USB3HDCAP and bit 9 for XCAPTURE */
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_HPD_A, !(hotplug && !hdcap->has_mcu));
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_HPD_B, !(hotplug && hdcap->has_mcu));
 }
 
-static void cpld_init(struct usb3hdcap *hdcap, u8 mux_val)
+static void cpld_write_unk3b(struct usb3hdcap *hdcap, u8 val)
 {
-	int k, status;
-
 	/*
 	 * cVar3 = i2c_read(param_1,0x98,0x3b,0);
 	 * if (cVar3 != '\0') {
@@ -61,38 +54,13 @@ static void cpld_init(struct usb3hdcap *hdcap, u8 mux_val)
 	 *   }
 	 * }
 	 */
-
 	if (u3hc_i2c_read(hdcap, ADDR_CPLD, 0x3b) != 0)
-		u3hc_i2c_write(hdcap, ADDR_CPLD, 0x3b, mux_val);
-
-	/*
-	 * local_res8[0] = '\x05';
-	 * i2c_write(param_1,0x98,0x20,local_res8,1);
-	 * cVar3 = FUN_140226fc4(param_1);
-	 * local_res8[0] = '\x01';
-	 * i2c_write(param_1,0x98,0,local_res8,1);
-	 * local_res8[0] = (-(cVar3 != '\0') & 0xfeU) - 2;
-	 * i2c_write(param_1,0x98,0x10,local_res8,1);
-	 */
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x05);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x00, 0x01);
-
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x10, hdcap->has_mcu ? 0xfc : 0xfe);
-
-	for (k = 0; k < 50; k++) {
-		status = u3hc_i2c_read(hdcap, ADDR_CPLD, 0x01);
-		if (status >= 0x03)
-			break;
-		msleep(20);
-	}
-
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x01, hdcap->has_mcu ? 0x03 : 0x02);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x11, 0xfc);
+		u3hc_i2c_write(hdcap, ADDR_CPLD, 0x3b, val);
 }
 
-/* Program the MST3367 for the timings it detected and pick up the format */
-static int usb3hdcap_set_detected_timings(struct usb3hdcap *hdcap,
-					  struct v4l2_dv_timings *timings)
+/* Make timings the current timings and derive the capture format from them */
+int usb3hdcap_hd_set_timings(struct usb3hdcap *hdcap,
+			     struct v4l2_dv_timings *timings)
 {
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
@@ -110,9 +78,7 @@ static int usb3hdcap_set_detected_timings(struct usb3hdcap *hdcap,
 
 	hdcap->mst_bt601 = fmt.format.colorspace == V4L2_COLORSPACE_SMPTE170M;
 
-	hdcap->detected_timings = *timings;
-	hdcap->detected_timings_present = 1;
-	hdcap->std = 0; /* no SD standard */
+	hdcap->timings = *timings;
 	hdcap->width = timings->bt.width;
 	hdcap->interlaced = timings->bt.interlaced;
 	hdcap->height = timings->bt.interlaced
@@ -120,6 +86,25 @@ static int usb3hdcap_set_detected_timings(struct usb3hdcap *hdcap,
 	hdcap->bpl = hdcap->width * 2;
 
 	return 0;
+}
+
+/* Start out with what is connected, default to 720p60 if no signal */
+static void usb3hdcap_hd_detect(struct usb3hdcap *hdcap,
+				struct v4l2_dv_timings *timings)
+{
+	static const struct v4l2_dv_timings def = V4L2_DV_BT_CEA_1280X720P60;
+	int ret;
+
+	ret = v4l2_subdev_call(hdcap->sd_mst3367, pad, query_dv_timings, 0,
+			       timings);
+	hdcap->no_signal = ret < 0;
+	if (hdcap->no_signal) {
+		dev_dbg(hdcap->dev, "no timings detected (%d)\n", ret);
+		*timings = def;
+	}
+
+	dev_dbg(hdcap->dev, "%dx%d%s\n", timings->bt.width, timings->bt.height,
+		timings->bt.interlaced ? "i" : "p");
 }
 
 /* ------------------------------------------------------------------ */
@@ -131,26 +116,20 @@ int usb3hdcap_hdmi_init(struct usb3hdcap *hdcap)
 	struct v4l2_dv_timings timings;
 	int ret;
 
-	/* CPLD init with HDMI input mux */
-	cpld_init(hdcap, 0x02);
+	cpld_write_unk3b(hdcap, 0x02);
+	u3hc_i2c_write(hdcap, ADDR_CPLD, CPLD_REG_ROUTING, CPLD_ROUTING_HDMI);
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_UNK0, 1);
+	if (hdcap->has_mcu)
+		u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_AUDIO_SEL, 0);
 
 	ret = v4l2_subdev_call(hdcap->sd_mst3367, video, s_routing,
 			       MST3367_INPUT_HDMI, 0, 0);
 	if (ret < 0)
 		return ret;
 
-	ret = v4l2_subdev_call(hdcap->sd_mst3367, pad, query_dv_timings, 0,
-			       &timings);
-	if (ret < 0)
-		return ret;
+	usb3hdcap_hd_detect(hdcap, &timings);
 
-	ret = usb3hdcap_set_detected_timings(hdcap, &timings);
-	if (ret < 0)
-		return ret;
-
-	dev_info(hdcap->dev, "hdmi_init: complete (%dx%d)\n",
-		 hdcap->width, hdcap->height);
-	return 0;
+	return usb3hdcap_hd_set_timings(hdcap, &timings);
 }
 
 /* ------------------------------------------------------------------ */
@@ -160,44 +139,20 @@ int usb3hdcap_hdmi_init(struct usb3hdcap *hdcap)
 int usb3hdcap_component_init(struct usb3hdcap *hdcap)
 {
 	struct v4l2_dv_timings timings;
-	int ret, use_height;
+	int ret;
 
-	/* CPLD init with component input mux */
-	cpld_init(hdcap, 0x80);
+	cpld_write_unk3b(hdcap, 0x80);
+	u3hc_i2c_write(hdcap, ADDR_CPLD, CPLD_REG_ROUTING, CPLD_ROUTING_COMPONENT);
+	u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_UNK0, 1);
+	if (hdcap->has_mcu)
+		u3hc_cpld_gpio_output(hdcap, CPLD_GPIO_AUDIO_SEL, 1);
 
 	ret = v4l2_subdev_call(hdcap->sd_mst3367, video, s_routing,
 			       MST3367_INPUT_COMPONENT, 0, 0);
 	if (ret < 0)
 		return ret;
 
-	/* Component CPLD routing, bit 4 = component input? */
-	u3hc_i2c_read(hdcap, ADDR_CPLD, 0x20);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x15);
+	usb3hdcap_hd_detect(hdcap, &timings);
 
-	/*
-	 * Wait for ADC to stabilize, windows driver does this but might be able
-	 * to decrease wait
-	 */
-	msleep(1000);
-
-	/* Final CPLD verify */
-	u3hc_i2c_read(hdcap, ADDR_CPLD, 0x20);
-	u3hc_i2c_write(hdcap, ADDR_CPLD, 0x20, 0x15);
-
-	ret = v4l2_subdev_call(hdcap->sd_mst3367, pad, query_dv_timings, 0,
-			       &timings);
-	if (ret < 0)
-		return ret;
-
-	u3hc_i2c_rmw(hdcap, ADDR_CPLD, 0x00, 0xff, 0x02);
-
-	ret = usb3hdcap_set_detected_timings(hdcap, &timings);
-	if (ret < 0)
-		return ret;
-
-	use_height = hdcap->interlaced ? hdcap->height * 2 : hdcap->height;
-	dev_info(hdcap->dev, "component_init: complete (%dx%d%s)\n",
-		 hdcap->width, use_height,
-		 hdcap->interlaced ? "i" : "p");
-	return 0;
+	return usb3hdcap_hd_set_timings(hdcap, &timings);
 }
