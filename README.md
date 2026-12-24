@@ -1,3 +1,13 @@
+# Soon to be deprecated
+
+This driver was upstreamed for Linux kernel 7.5. I'm still making enhancements
+and will probably push them here for the next six or so months until 7.5 is out
+and widely adopted, but they'll go upstream first and this repo will be more of
+an afterthought. I recommend upgrading to kernel 7.5 when it's out to get the
+upstream version of the driver!
+
+---
+
 # StarTech USB3HDCAP Linux Driver
 
 ![OBS screenshot](ss.png)
