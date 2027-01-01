@@ -86,7 +86,8 @@ static const struct v4l2_dv_timings_cap mst3367_hdmi_timings_cap = {
 		.max_pixelclock = 148500000, /* 1080p60 */
 		.standards = V4L2_DV_BT_STD_CEA861 | V4L2_DV_BT_STD_DMT,
 		.capabilities = V4L2_DV_BT_CAP_PROGRESSIVE |
-				V4L2_DV_BT_CAP_INTERLACED,
+				V4L2_DV_BT_CAP_INTERLACED |
+				V4L2_DV_BT_CAP_CUSTOM,
 	},
 };
 
@@ -589,6 +590,31 @@ static const struct v4l2_dv_timings *match_hdmi_timing(int hactive, int vtotal,
 	return best;
 }
 
+/* line multiplied Standard Definition: height from the 480/525 or 576/625 ratio */
+static int hdmi_custom_timing(int htotal, int vtotal, int hactive, int vfreq,
+			      struct v4l2_dv_timings *t)
+{
+	struct v4l2_bt_timings *bt = &t->bt;
+	int vactive = vfreq < 550 ? DIV_ROUND_CLOSEST(vtotal * 576, 625) :
+				    DIV_ROUND_CLOSEST(vtotal * 480, 525);
+
+	if (htotal <= hactive || vtotal <= vactive || vfreq <= 0)
+		return -ERANGE;
+
+	memset(t, 0, sizeof(*t));
+	t->type = V4L2_DV_BT_656_1120;
+	bt->width = hactive;
+	bt->height = vactive;
+	bt->hbackporch = htotal - hactive;
+	bt->vbackporch = vtotal - vactive;
+	bt->pixelclock = div_u64((u64)htotal * vtotal * vfreq, 10);
+
+	if ((bt->width & 1) ||
+	    !v4l2_valid_dv_timings(t, &mst3367_hdmi_timings_cap, NULL, NULL))
+		return -ERANGE;
+	return 0;
+}
+
 static int hdmi_poll_signal(struct mst3367 *mst,
 			    struct v4l2_dv_timings *timings)
 {
@@ -660,10 +686,17 @@ static int hdmi_poll_signal(struct mst3367 *mst,
 
 		std = match_hdmi_timing(hactive, vtotal, vfreq);
 		if (!std) {
-			dev_err(mst->dev,
-				"unsupported HDMI timing: htotal=%d vtotal=%d hactive=%d vfreq=%d.%d\n",
-				htotal, vtotal, hactive, vfreq / 10, vfreq % 10);
-			return -ERANGE;
+			if (hdmi_custom_timing(htotal, vtotal, hactive, vfreq,
+					       timings)) {
+				dev_err(mst->dev,
+					"unsupported HDMI timing: htotal=%d vtotal=%d hactive=%d vfreq=%d.%d\n",
+					htotal, vtotal, hactive, vfreq / 10, vfreq % 10);
+				return -ERANGE;
+			}
+			dev_info(mst->dev,
+				 "HDMI mode: %ux%up, non-standard, height estimated\n",
+				 timings->bt.width, timings->bt.height);
+			return 0;
 		}
 
 		/* 100 = 8 bit, 125 = 10 bit, 150 = 12 bit deep color */
